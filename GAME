@@ -1,0 +1,2493 @@
+# CLASH-YUTICS
+이민혁과친구들
+import random
+import sys
+import math
+import pygame
+import os
+
+# -----------------------------
+# 설정
+# -----------------------------
+
+###독자코드
+
+
+WIDTH, HEIGHT = 1360, 768
+FPS = 60
+BG = (245, 239, 222)
+DARK = (45, 42, 38)
+BLUE = (65, 125, 220)
+RED = (220, 75, 75)
+GOLD = (220, 165, 55)
+GREEN = (70, 155, 105)
+WHITE = (255, 255, 255)
+
+# 바깥 윷판 경로: 시작점에서 반시계 방향으로 한 바퀴
+# 29개 발판: 외곽 16개 + 대각선 내부 12개 + 중앙 1개
+# 좌하단 출발점에서 왼쪽 변을 따라 위로 이동하는 외곽 경로
+# 전통 윷판: 외곽 20개 + 대각선 내부 8개 + 중앙 1개 = 29개
+# 좌우 반전된 배치: 출발은 오른쪽 아래(BR), 진행은 오른쪽 변부터 반시계 방향
+OUTER_ROUTE = [
+    "BR", "R1", "R2", "R3", "R4",
+    "TR", "T1", "T2", "T3", "T4",
+    "TL", "L1", "L2", "L3", "L4",
+    "BL", "B1", "B2", "B3", "B4"
+]
+
+# 각 모서리에서 중앙까지 중간 발판은 정확히 2개
+DIAGONAL_TL_BR = ["TL", "D1A", "D1B", "C", "D1C", "D1D", "BR"]
+DIAGONAL_TR_BL = ["TR", "D2A", "D2B", "C", "D2C", "D2D", "BL"]
+
+# 보드 왼쪽/오른쪽 x좌표를 뒤집어 출발점을 오른쪽 아래로 배치
+NODE_COORDS = {
+    # 외곽 오른쪽 변: 아래에서 위로
+    "BR": (612, 648), "R1": (612, 553), "R2": (612, 457),
+    "R3": (612, 361), "R4": (612, 266), "TR": (612, 170),
+    # 위쪽 변: 오른쪽에서 왼쪽으로
+    "T1": (512, 170), "T2": (413, 170), "T3": (314, 170),
+    "T4": (214, 170), "TL": (115, 170),
+    # 왼쪽 변: 위에서 아래로
+    "L1": (115, 266), "L2": (115, 361), "L3": (115, 457),
+    "L4": (115, 553), "BL": (115, 648),
+    # 아래쪽 변: 왼쪽에서 오른쪽으로
+    "B1": (214, 648), "B2": (314, 648), "B3": (413, 648),
+    "B4": (512, 648),
+
+    # 왼쪽 위 -> 중앙 -> 오른쪽 아래
+    "D1A": (198, 250), "D1B": (281, 329),
+    "C": (363, 409),
+    "D1C": (446, 489), "D1D": (529, 568),
+
+    # 오른쪽 위 -> 중앙 -> 왼쪽 아래
+    "D2A": (529, 250), "D2B": (446, 329),
+    "D2C": (281, 489), "D2D": (198, 568),
+}
+START_POS = "BR"
+
+
+class Piece:
+    def __init__(self, owner, number):
+        self.owner = owner
+        self.number = number
+        self.position = START_POS
+        self.previous_node = None
+        self.path_history = []
+        self.started = False
+        self.finished = False
+        self.shield = False
+        # 지속 상태: effect key -> 표시 이름
+        self.statuses = {}
+
+    def add_status(self, key, label):
+        """같은 상태는 중첩하지 않고, 서로 다른 상태는 함께 보유한다."""
+        if key in self.statuses:
+            return False
+        self.statuses[key] = label
+        return True
+
+    def has_status(self, key):
+        return key in self.statuses
+
+    def remove_status(self, key):
+        return self.statuses.pop(key, None) is not None
+
+    def clear_statuses(self):
+        self.statuses.clear()
+
+    def reset(self):
+        self.position = START_POS
+        self.previous_node = None
+        self.path_history.clear()
+        self.started = False
+        self.finished = False
+        self.shield = False
+        self.statuses.clear()
+
+
+class Card:
+    def __init__(self, name, description, effect):
+        self.name = name
+        self.description = description
+        self.effect = effect
+
+    def use(self, game, player, piece):
+        return game.apply_card(self, player, piece)
+
+
+CARD_DEFINITIONS = [
+    ("등가교환?", "내 말 하나와 상대 말 하나의 위치 교환", "exchange"),
+    ("딸깍", "윷 결과를 도·개·걸·윷·모 중 선택", "choose_roll"),
+    ("물귀신", "내 말 하나와 상대 말 하나를 함께 잡기", "mutual_capture"),
+    ("저주", "상대의 다음 윷 이동 수를 2 감소", "curse"),
+    ("낙", "상대의 다음 윷 결과를 0으로 만들기", "zero"),
+    ("버스 승차", "내 말 하나를 원하는 아군 말 위치로 이동", "bus"),
+    ("빙결", "상대 말 하나의 다음 이동 시도 1회를 취소", "freeze"),
+    ("희생", "내 말 하나를 제거하고 다른 말 3칸 이동", "sacrifice"),
+    ("천지지변", "모든 진행 중인 말을 무작위 발판으로 이동", "earthquake"),
+    ("뒤로걷는자", "내 말 하나가 다음 이동을 반대 방향으로 수행", "reverse"),
+    ("윷생역전", "다음에 도가 나오면 10칸 이동", "yutseung"),
+    ("모아니면도", "다음 윷 결과를 도 또는 모로 제한", "all_or_nothing"),
+    ("도둑질", "상대 손패에서 무작위 카드 한 장을 훔쳐 사용", "steal"),
+    ("랜덤 박스", "내 덱/손패의 무작위 카드 효과 즉시 발동", "random_box"),
+    ("반동", "내 말 하나를 10칸 이동시키고 다음 내 턴을 쉼", "recoil"),
+    ("귀환", "내 말 하나를 출발 위치로 보냄", "return"),
+    ("쪽박", "상대 다음 턴의 윷 1회를 빽도 2회로 처리", "jjokbak"),
+    ("지진", "내 말은 한 칸 전진, 상대 말은 한 칸 후퇴", "quake"),
+]
+
+
+class Player:
+    def __init__(self, name, color):
+        self.name = name
+        self.color = color
+        self.pieces = [Piece(self, i) for i in range(4)]
+        self.deck = [Card(*definition) for definition in CARD_DEFINITIONS]
+        random.shuffle(self.deck)
+        self.hand = []
+        self.discard = []
+
+    def draw(self):
+        if len(self.hand) >= 5:
+            return
+        if not self.deck and self.discard:
+            self.deck = self.discard[:]
+            self.discard.clear()
+            random.shuffle(self.deck)
+        if self.deck:
+            self.hand.append(self.deck.pop())
+
+    def all_finished(self):
+        return all(piece.finished for piece in self.pieces)
+
+
+class Board:
+    """전통 윷판의 29개 발판과 실제 연결 경로를 관리한다."""
+    CORNERS = {"BL", "TL", "TR", "BR"}
+
+    def __init__(self):
+        self.outer_index = {node: i for i, node in enumerate(OUTER_ROUTE)}
+        self.diagonal_routes = (DIAGONAL_TL_BR, DIAGONAL_TR_BL)
+        self.shortcut_first = {
+            "TL": "D1A",
+            "BR": "D1D",
+            "TR": "D2A",
+            # BL에서는 우상향 대각선 진입을 허용하지 않는다.
+        }
+
+    def next_node(self, current, previous=None, take_shortcut=False):
+        # 모서리에서는 첫 이동 칸에서 선택한 경로를 적용한다.
+        if current in self.CORNERS:
+            # 좌하단(BL)에서 우상향 대각선으로 진입하는 분기는 차단한다.
+            if take_shortcut and current in self.shortcut_first:
+                return self.shortcut_first[current]
+            idx = self.outer_index[current]
+            return OUTER_ROUTE[(idx + 1) % len(OUTER_ROUTE)]
+
+        # 중앙에서는 우상단에서 진입한 경우 지름길 버튼으로 우하향(D1C)을 선택할 수 있다.
+        if current == "C":
+            if take_shortcut and previous == "D2B":
+                return "D1C"
+            for route in self.diagonal_routes:
+                if previous in route:
+                    idx = route.index("C")
+                    prev_idx = route.index(previous)
+                    direction = 1 if idx > prev_idx else -1
+                    nxt = idx + direction
+                    return route[nxt] if 0 <= nxt < len(route) else None
+            return None
+
+        # 대각선 발판은 현재/이전 발판이 함께 포함된 경로를 사용한다.
+        for route in self.diagonal_routes:
+            if current in route and previous in route:
+                idx, prev_idx = route.index(current), route.index(previous)
+                direction = 1 if idx > prev_idx else -1
+                nxt = idx + direction
+                return route[nxt] if 0 <= nxt < len(route) else None
+
+        # 이전 발판 정보가 없는 경우의 복구 경로
+        for route in self.diagonal_routes:
+            if current in route:
+                idx = route.index(current)
+                return route[idx + 1] if idx + 1 < len(route) else None
+
+        idx = self.outer_index[current]
+        return OUTER_ROUTE[(idx + 1) % len(OUTER_ROUTE)]
+
+    def draw(self, screen):
+        # 보드 바닥판과 경로. 실제 스프라이트가 준비되면 이 메서드의 바닥판만 이미지로 교체한다.
+        # 노드 좌표의 실제 범위에 맞춘 정방형 보드 프레임
+        board_rect = pygame.Rect(438, 94, 475, 460)
+        pygame.draw.rect(screen, (20, 17, 39), board_rect.move(0, 9), border_radius=30)
+        pygame.draw.rect(screen, (117, 83, 112), board_rect, border_radius=30)
+        pygame.draw.rect(screen, (45, 38, 76), board_rect.inflate(-16, -16),
+                         border_radius=25)
+        pygame.draw.rect(screen, (218, 177, 125), board_rect.inflate(-32, -32), 3,
+                         border_radius=20)
+
+        outer_points = [UILayout.board_point(n) for n in OUTER_ROUTE]
+        pygame.draw.lines(screen, (112, 78, 61), True, outer_points, 9)
+        for route in self.diagonal_routes:
+            points = [UILayout.board_point(n) for n in route]
+            pygame.draw.lines(screen, (145, 101, 74), False, points, 9)
+
+        for node in NODE_COORDS:
+            x, y = UILayout.board_point(node)
+            radius = 25 if node in self.CORNERS or node == "C" else 19
+            fill = (255, 222, 174) if node != "C" else (255, 205, 115)
+            pygame.draw.circle(screen, (91, 61, 52), (x, y), radius + 2)
+            pygame.draw.circle(screen, fill, (x, y), radius)
+            pygame.draw.circle(screen, (105, 72, 57), (x, y), radius, 2)
+        cx, cy = UILayout.board_point("C")
+        pygame.draw.circle(screen, UITheme.GOLD, (cx, cy), 6)
+
+
+
+# -----------------------------
+# 카드 전용 시각 효과 시스템
+# -----------------------------
+
+
+###독자코드
+
+
+EFFECT_COLORS = {
+    "exchange": (255, 205, 90), "choose_roll": (255, 225, 105),
+    "mutual_capture": (90, 205, 235), "curse": (170, 105, 225),
+    "zero": (190, 195, 210), "bus": (105, 220, 165),
+    "freeze": (125, 220, 255), "sacrifice": (245, 105, 105),
+    "earthquake": (255, 155, 65), "reverse": (145, 175, 255),
+    "yutseung": (255, 205, 75), "all_or_nothing": (255, 175, 90),
+    "steal": (185, 125, 235), "random_box": (255, 220, 110),
+    "recoil": (255, 135, 105), "return": (100, 185, 255),
+    "jjokbak": (155, 155, 170), "quake": (220, 165, 105),
+}
+
+class CardVFX:
+    """약 1.3초 동안 카드별 색상/모양을 달리해 보여주는 가벼운 파티클 연출."""
+    def __init__(self, card):
+        self.card = card
+        self.effect = card.effect
+        self.color = EFFECT_COLORS.get(self.effect, (245, 205, 110))
+        self.started = pygame.time.get_ticks()
+        self.duration = 1350
+        self.particles = []
+        self.shake = self.effect in ("earthquake", "quake")
+        self.center = (660, 405)
+        self._seed_particles()
+
+    def _seed_particles(self):
+        cx, cy = self.center
+        for _ in range(58):
+            angle = random.uniform(0, 6.28318)
+            speed = random.uniform(1.0, 4.2)
+            self.particles.append([cx, cy, math.cos(angle)*speed, math.sin(angle)*speed,
+                                   random.randint(2, 5), random.randint(450, 1100)])
+
+    def progress(self):
+        return min(1.0, (pygame.time.get_ticks() - self.started) / self.duration)
+
+    def update(self, dt):
+        for particle in self.particles:
+            particle[0] += particle[2] * dt * 60
+            particle[1] += particle[3] * dt * 60
+            particle[5] -= dt * 1000
+
+    def draw(self, screen, font):
+        # 공통 어둡게 처리, 공통 마법진, 공통 파티클, 중앙 카드 확대 연출은 사용하지 않는다.
+        # 각 카드의 전용 도형만 투명 레이어에 그려 기존 게임 UI와 겹치지 않게 한다.
+        elapsed = pygame.time.get_ticks() - self.started
+        t = self.progress()
+        cx, cy = self.center
+
+        # 카드별 전용 시그니처 연출: 이 카드에만 해당하는 고유 도형을 그린다.
+        fx = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+        phase = elapsed / 1000.0
+        pulse2 = 0.75 + 0.25 * math.sin(phase * 8)
+        accent = self.color
+
+        def ring(r, width=3, color=None, start=0, span=math.tau):
+            color = color or accent
+            rect = pygame.Rect(0, 0, int(r * 2), int(r * 2))
+            rect.center = (cx, cy)
+            pygame.draw.arc(fx, (*color, 220), rect, start, start + span, width)
+
+        def ray(angle, r1, r2, width=4, color=None):
+            color = color or accent
+            a = (int(cx + math.cos(angle) * r1), int(cy + math.sin(angle) * r1))
+            b = (int(cx + math.cos(angle) * r2), int(cy + math.sin(angle) * r2))
+            pygame.draw.line(fx, (*color, 225), a, b, width)
+
+        def shard(x, y, size, angle, color=None):
+            color = color or accent
+            pts = []
+            for k, scale in enumerate((1, .35, .8, .25)):
+                a = angle + k * math.pi / 2
+                pts.append((int(x + math.cos(a) * size * scale),
+                            int(y + math.sin(a) * size * scale)))
+            pygame.draw.polygon(fx, (*color, 225), pts, 2)
+
+        # 등가교환: 두 개의 원형 문양이 서로 교차하며 위치를 바꾸는 연출
+        if self.effect == "exchange":
+            shift = 55 * math.sin(phase * 4)
+            for x in (int(cx - shift), int(cx + shift)):
+                pygame.draw.circle(fx, (255, 224, 125, 55), (x, cy), 43, 0)
+                pygame.draw.circle(fx, (255, 224, 125, 230), (x, cy), 43, 3)
+            pygame.draw.arc(fx, (255, 245, 190, 240), (cx-100, cy-72, 200, 144), phase, phase+math.pi*1.6, 4)
+            pygame.draw.arc(fx, (255, 245, 190, 240), (cx-100, cy-72, 200, 144), phase+math.pi, phase+math.pi*2.6, 4)
+        # 딸깍: 커다란 버튼과 눌리는 충격파
+        elif self.effect == "choose_roll":
+            r = int(43 * (1 - .18 * pulse2))
+            pygame.draw.circle(fx, (255, 238, 145, 75), (cx, cy+5), r+18)
+            pygame.draw.circle(fx, (255, 218, 90, 245), (cx, cy+5), r, 6)
+            pygame.draw.circle(fx, (255, 250, 205, 245), (cx, cy-2), r-10, 3)
+            pygame.draw.line(fx, (255,255,235,240), (cx-13,cy-12), (cx+13,cy+10), 5)
+            pygame.draw.line(fx, (255,255,235,240), (cx+13,cy-12), (cx-13,cy+10), 5)
+        # 물귀신: 양쪽에서 올라오는 물결과 물방울
+        elif self.effect == "mutual_capture":
+            for i in range(3):
+                y = int(cy + 38 + i*15 + math.sin(phase*5+i)*5)
+                wave_rect = pygame.Rect(cx-112-i*8, y-24, 224+i*16, 58)
+                pygame.draw.arc(fx, (100, 220, 245, 220), wave_rect, 0, math.pi, 3)
+            for i in range(9):
+                a = phase*2 + i*math.tau/9
+                x, y = cx+math.cos(a)*82, cy+math.sin(a)*38
+                pygame.draw.circle(fx, (155,240,255,230), (int(x),int(y)), 4+i%3)
+        # 저주: 보라색 룬과 바깥으로 뻗는 사슬
+        elif self.effect == "curse":
+            ring(76, 4, (195,125,255)); ring(58, 2, (120,65,180), phase, math.pi*1.5)
+            for i in range(8):
+                a=phase*-.8+i*math.tau/8
+                ray(a, 68, 112, 4, (185,115,245))
+                x,y=cx+math.cos(a)*112,cy+math.sin(a)*112
+                pygame.draw.circle(fx,(215,165,255,235),(int(x),int(y)),6,2)
+        # 낙: 윷가락이 떨어지고 먼지 고리가 번짐
+        elif self.effect == "zero":
+            drop = int((elapsed % 650) / 650 * 70)
+            for dx, tilt in ((-22,-.25),(18,.2)):
+                x,y=cx+dx,cy-78+drop
+                pygame.draw.line(fx,(235,235,245,240),(x+int(tilt*18),y-18),(x-int(tilt*18),y+18),9)
+                pygame.draw.line(fx,(110,115,135,230),(x+int(tilt*18),y-18),(x-int(tilt*18),y+18),2)
+            ring(45 + int(drop*.45), 3, (220,225,240))
+        # 버스 승차: 궤적을 남기는 작은 버스 실루엣
+        elif self.effect == "bus":
+            bx = cx - 90 + int((elapsed % 900) / 900 * 180)
+            pygame.draw.line(fx,(125,245,185,210),(cx-115,cy+47),(cx+115,cy+47),3)
+            pygame.draw.rect(fx,(130,245,185,235),(bx-30,cy-24,60,42),border_radius=9)
+            pygame.draw.rect(fx,(235,255,240,245),(bx-20,cy-16,18,14),border_radius=3)
+            pygame.draw.rect(fx,(235,255,240,245),(bx+4,cy-16,18,14),border_radius=3)
+            pygame.draw.circle(fx,(70,125,100,245),(bx-17,cy+20),7)
+            pygame.draw.circle(fx,(70,125,100,245),(bx+18,cy+20),7)
+        # 빙결: 육각 얼음 결정이 바깥에서 솟아남
+        elif self.effect == "freeze":
+            ring(74,3,(170,240,255))
+            for i in range(6):
+                a=phase*.35+i*math.tau/6
+                x,y=cx+math.cos(a)*95,cy+math.sin(a)*70
+                shard(x,y,25,a,(175,240,255))
+                ray(a,35,70,2,(225,250,255))
+        # 희생: 붉은 제단의 불꽃과 에너지 상승
+        elif self.effect == "sacrifice":
+            pygame.draw.polygon(fx,(255,125,115,220),[(cx,cy-92),(cx+78,cy+48),(cx-78,cy+48)],2)
+            ring(55,4,(255,120,105),phase,math.pi*1.7)
+            for i in range(7):
+                x=cx+math.sin(phase*3+i)*35
+                y=cy+45-(elapsed*.12+i*17)%115
+                pygame.draw.circle(fx,(255,170,120,220),(int(x),int(y)),4+i%3)
+        # 천지지변: 번개가 교차하고 지면 균열이 뻗음
+        elif self.effect == "earthquake":
+            for xoff in (-68,0,68):
+                pts=[(cx+xoff-12,cy-105),(cx+xoff+8,cy-45),(cx+xoff-10,cy-5),(cx+xoff+14,cy+65)]
+                pygame.draw.lines(fx,(255,205,105,245),False,pts,5)
+            for i in range(5):
+                y=cy+55+i*8
+                pygame.draw.line(fx,(255,165,85,220),(cx-110,y),(cx-35,y+12),3)
+                pygame.draw.line(fx,(255,165,85,220),(cx+35,y+12),(cx+110,y),3)
+        # 뒤로걷는자: 역회전 시계와 되감기 화살표
+        elif self.effect == "reverse":
+            ring(76,5,(165,195,255),-phase*2,math.pi*1.65)
+            pygame.draw.circle(fx,(210,225,255,230),(cx,cy),5)
+            pygame.draw.line(fx,(210,225,255,240),(cx,cy),(cx-25,cy-27),4)
+            pygame.draw.line(fx,(210,225,255,240),(cx,cy),(cx+29,cy-8),4)
+            pygame.draw.polygon(fx,(210,225,255,240),[(cx-75,cy-42),(cx-95,cy-48),(cx-88,cy-26)],2)
+        # 윷생역전: 황금빛 별과 위로 솟는 광선
+        elif self.effect == "yutseung":
+            for i in range(12):
+                a=phase*.7+i*math.tau/12
+                ray(a,38,108,3,(255,220,105))
+            for i in range(5):
+                a=-math.pi/2+i*math.tau/5
+                shard(cx+math.cos(a)*55,cy+math.sin(a)*55,17,a,(255,245,170))
+        # 모아니면도: 회전하는 윷가락 두 개와 결과 링
+        elif self.effect == "all_or_nothing":
+            for i in range(4):
+                a=phase*3+i*math.pi/2
+                x,y=cx+math.cos(a)*58,cy+math.sin(a)*36
+                pygame.draw.line(fx,(255,205,120,240),(x-10,y-20),(x+10,y+20),8)
+                pygame.draw.line(fx,(255,250,220,240),(x-10,y-20),(x+10,y+20),2)
+            ring(95,3,(255,190,100),phase*2,math.pi*1.8)
+        # 도둑질: 그림자 손가락과 카드가 빨려 들어가는 연출
+        elif self.effect == "steal":
+            pygame.draw.arc(fx,(190,135,245,235),(cx-105,cy-50,210,130),math.pi,math.tau,5)
+            card_pts=[(cx+38,cy-48),(cx+82,cy-38),(cx+73,cy+22),(cx+29,cy+12)]
+            pygame.draw.polygon(fx,(220,190,255,240),card_pts,3)
+            for i in range(3):
+                pygame.draw.line(fx,(170,110,230,235),(cx-65+i*13,cy+35),(cx+25,cy-5+i*9),5)
+        # 랜덤 박스: 흔들리는 보물상자와 열리는 빛
+        elif self.effect == "random_box":
+            bob=int(math.sin(phase*12)*5)
+            box=pygame.Rect(cx-52,cy-28+bob,104,67)
+            pygame.draw.rect(fx,(165,105,45,245),box,border_radius=8)
+            pygame.draw.rect(fx,(255,215,105,245),box,4,border_radius=8)
+            lid=pygame.Rect(cx-56,cy-48+bob,112,28)
+            pygame.draw.rect(fx,(205,145,65,245),lid,border_radius=7)
+            pygame.draw.rect(fx,(255,230,145,245),lid,3,border_radius=7)
+            pygame.draw.rect(fx,(255,240,170,245),(cx-8,cy-17+bob,16,25),border_radius=4)
+            for i in range(7):
+                a=phase*1.4+i*math.tau/7
+                x,y=cx+math.cos(a)*88,cy-45+math.sin(a)*45
+                shard(x,y,12,a,(255,230,130))
+        # 반동: 눌렸다 튀어 오르는 동심원 충격파
+        elif self.effect == "recoil":
+            r=35+int((elapsed%550)/550*75)
+            ring(r,5,(255,150,115))
+            pygame.draw.arc(fx,(255,220,190,235),(cx-65,cy-65,130,130),phase,phase+math.pi,5)
+            for i in range(8):
+                ray(i*math.tau/8,r,r+22,4,(255,175,135))
+        # 귀환: 포털 소용돌이와 안쪽으로 빨려드는 빛
+        elif self.effect == "return":
+            for i in range(4):
+                r=28+i*17
+                ring(r,3,(115,205,255),phase*(1 if i%2 else -1)+i*.5,math.pi*1.55)
+            for i in range(10):
+                a=-phase*1.8+i*math.tau/10
+                x,y=cx+math.cos(a)*92,cy+math.sin(a)*58
+                pygame.draw.circle(fx,(180,230,255,230),(int(x),int(y)),4)
+        # 쪽박: 깨진 항아리와 어두운 파편
+        elif self.effect == "jjokbak":
+            pot=[(cx-43,cy-38),(cx+43,cy-38),(cx+32,cy+35),(cx,cy+54),(cx-32,cy+35)]
+            pygame.draw.polygon(fx,(190,195,210,235),pot,4)
+            pygame.draw.lines(fx,(115,120,140,245),False,[(cx+3,cy-38),(cx-12,cy-5),(cx+9,cy+9),(cx-5,cy+35)],4)
+            for i in range(8):
+                a=phase+i*math.tau/8
+                shard(cx+math.cos(a)*80,cy+math.sin(a)*62,12,a,(165,170,190))
+        # 지진: 갈라지는 지면과 양옆으로 튀는 돌조각
+        elif self.effect == "quake":
+            pygame.draw.lines(fx,(235,190,135,245),False,[(cx,cy-12),(cx-18,cy+12),(cx+8,cy+30),(cx-12,cy+58)],5)
+            pygame.draw.lines(fx,(235,190,135,245),False,[(cx,cy+5),(cx+24,cy+24),(cx+10,cy+48),(cx+35,cy+70)],4)
+            for i in range(8):
+                a=phase+i*math.tau/8
+                shard(cx+math.cos(a)*90,cy+math.sin(a)*55,10,a,(220,180,125))
+
+        # 모든 카드에 공통으로 적용되는 화려한 강조 연출:
+        # 바깥쪽 빛 고리와 짧은 광선을 추가하되, 카드별 전용 도형은 그대로 유지한다.
+        glow = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+        pulse = 0.5 + 0.5 * math.sin(phase * 7)
+        outer_r = int(112 + pulse * 13)
+        pygame.draw.circle(glow, (*accent, 28), (cx, cy), outer_r + 18)
+        pygame.draw.circle(glow, (*accent, 190), (cx, cy), outer_r, 3)
+        pygame.draw.circle(glow, (255, 255, 255, 150), (cx, cy), outer_r - 9, 1)
+        for i in range(12):
+            a = phase * 0.55 + i * math.tau / 12
+            r1, r2 = outer_r + 7, outer_r + 19 + int(pulse * 8)
+            p1 = (int(cx + math.cos(a) * r1), int(cy + math.sin(a) * r1))
+            p2 = (int(cx + math.cos(a) * r2), int(cy + math.sin(a) * r2))
+            pygame.draw.line(glow, (*accent, 205), p1, p2, 3)
+        screen.blit(glow, (0, 0))
+        screen.blit(fx, (0, 0))
+
+        # 카드 이름은 어떤 카드든 윷판 중앙에 동일한 방식으로 표시한다.
+        title_font = pygame.font.SysFont("malgungothic", 31, bold=True)
+        title = title_font.render(self.card.name, True, (255, 248, 225))
+        title_rect = title.get_rect(center=(cx, cy))
+        plate = pygame.Surface((title_rect.width + 42, 58), pygame.SRCALPHA)
+        pygame.draw.rect(plate, (25, 24, 38, 205), plate.get_rect(), border_radius=13)
+        pygame.draw.rect(plate, (*accent, 245), plate.get_rect(), 3, border_radius=13)
+        pygame.draw.rect(plate, (255, 255, 255, 95),
+                         plate.get_rect().inflate(-8, -8), 1, border_radius=9)
+        screen.blit(plate, plate.get_rect(center=(cx, cy)))
+        screen.blit(title, title_rect)
+
+
+
+
+# 카드별 스프라이트 시트 애니메이션 설정.
+# 셀 크기는 192x192이며, 여러 애니메이션이 섞인 시트는 검토한 단일 행만 잘라 사용한다.
+# (파일명, 행 인덱스, 시작 열, 프레임 수)
+CARD_VFX_SPRITES = {
+    "exchange": ("Magic2.png", 1, 1, 4),
+    "choose_roll": ("Stick.png", 0, 0, 5),
+    "mutual_capture": ("Darkness4.png", 1, 0, 5),
+    "curse": ("Curse.png", 1, 0, 5),
+    "zero": ("StateDown2.png", 2, 0, 5),
+    "bus": ("Wind1.png", 0, 1, 4),
+    "freeze": ("Ice3.png", 1, 0, 4),
+    "sacrifice": ("Explosion1.png", 1, 0, 5),
+    "earthquake": ("Earth5.png", 1, 0, 5),
+    "reverse": ("Wind2.png", 0, 0, 5),
+    "yutseung": ("Thunder1.png", 0, 0, 4),
+    "all_or_nothing": ("StateChaos.png", 4, 0, 4),
+    "steal": ("Absorb.png", 2, 0, 5),
+    "recoil": ("Blow.png", 0, 0, 5),
+    "return": ("Light2.png", 1, 0, 5),
+    "jjokbak": ("StateDown3.png", 1, 0, 5),
+    "quake": ("Earth3.png", 0, 0, 5),
+}
+
+
+###AI활용
+
+class SpriteSheetCardVFX:
+    """카드에 연결된 스프라이트 시트의 지정 행을 순서대로 재생한다."""
+    CELL = 192
+
+    def __init__(self, card, asset_root):
+        self.card = card
+        self.effect = card.effect
+        self.started = pygame.time.get_ticks()
+        self.duration = 1250
+        self.center = (660, 405)
+        filename, row, start_col, frame_count = CARD_VFX_SPRITES[self.effect]
+        path = os.path.join(asset_root, "vfx", filename)
+        sheet = pygame.image.load(path).convert_alpha()
+        self.frames = []
+        for col in range(start_col, start_col + frame_count):
+            rect = pygame.Rect(
+                col * self.CELL, row * self.CELL, self.CELL, self.CELL
+            )
+            if rect.right <= sheet.get_width() and rect.bottom <= sheet.get_height():
+                frame = sheet.subsurface(rect).copy()
+                # 완전히 비어 있는 셀은 재생 목록에서 제외한다.
+                if frame.get_bounding_rect().width > 0:
+                    self.frames.append(frame)
+        if not self.frames:
+            raise ValueError(f"{filename}에서 유효한 프레임을 찾지 못했습니다.")
+        self.duration = max(950, len(self.frames) * 190)
+
+    def progress(self):
+        return min(1.0, (pygame.time.get_ticks() - self.started) / self.duration)
+
+    def update(self, dt):
+        pass
+
+    def draw(self, screen, font):
+        elapsed = pygame.time.get_ticks() - self.started
+        progress = self.progress()
+        frame_index = min(len(self.frames) - 1, int(progress * len(self.frames)))
+        frame = self.frames[frame_index]
+        display_size = (224, 224)
+        image = pygame.transform.smoothscale(frame, display_size)
+        # 마지막 구간에서 부드럽게 사라진다.
+        if progress > 0.82:
+            image.set_alpha(max(0, int(255 * (1.0 - (progress - 0.82) / 0.18))))
+        screen.blit(image, image.get_rect(center=self.center))
+
+        title_font = pygame.font.SysFont("malgungothic", 27, bold=True)
+        title = title_font.render(self.card.name, True, (255, 248, 225))
+        plate = pygame.Surface((title.get_width() + 34, 46), pygame.SRCALPHA)
+        pygame.draw.rect(plate, (25, 24, 38, 210), plate.get_rect(), border_radius=11)
+        pygame.draw.rect(plate, (245, 190, 83, 240), plate.get_rect(), 2, border_radius=11)
+        screen.blit(plate, plate.get_rect(center=(self.center[0], self.center[1] + 126)))
+        screen.blit(title, title.get_rect(center=(self.center[0], self.center[1] + 126)))
+
+
+# -----------------------------
+# GUI 레이아웃 및 재사용 UI 컴포넌트
+# -----------------------------
+class UILayout:
+    """1360x768 기준 화면 배치. 이미지 교체 시 이 좌표만 조정하면 된다."""
+    SCREEN = pygame.Rect(0, 0, WIDTH, HEIGHT)
+    PLAYER = pygame.Rect(18, 82, 285, 142)
+    OPPONENT = pygame.Rect(1057, 82, 285, 142)
+    RESULT = pygame.Rect(18, 555, 195, 195)
+    ACTION = pygame.Rect(230, 555, 850, 195)
+    THROW = pygame.Rect(1095, 555, 247, 195)
+
+    # 발판 좌표와 프레임을 동일한 변환 기준으로 확대해 정렬한다.
+    # 변환 후 발판 범위: x=467~884, y=123~524
+    BOARD_SCALE_X = 0.84
+    BOARD_SCALE_Y = 0.84
+    BOARD_OFFSET_X = 370
+    BOARD_OFFSET_Y = -20
+
+    @classmethod
+    def board_point(cls, node):
+        x, y = NODE_COORDS[node]
+        return (int(x * cls.BOARD_SCALE_X + cls.BOARD_OFFSET_X),
+                int(y * cls.BOARD_SCALE_Y + cls.BOARD_OFFSET_Y))
+
+
+class UITheme:
+    """이미지 스프라이트가 준비되기 전까지 사용하는 임시 팔레트."""
+    BACKGROUND = (31, 31, 63)
+    PANEL = (38, 35, 61)
+    PANEL_INNER = (49, 45, 75)
+    BORDER = (174, 145, 196)
+    GOLD = (245, 190, 83)
+    TEXT = (245, 239, 230)
+    MUTED = (190, 184, 207)
+    BLUE = (74, 157, 245)
+    RED = (238, 103, 105)
+    CARD = (55, 49, 79)
+
+
+class UIPanel:
+    def __init__(self, rect, title=None, accent=None):
+        self.rect = pygame.Rect(rect)
+        self.title = title
+        self.accent = accent or UITheme.BORDER
+
+    def draw(self, surface, title_font, body_font):
+        pygame.draw.rect(surface, (17, 17, 36), self.rect.move(0, 5), border_radius=13)
+        panel_fill = pygame.Surface(self.rect.size, pygame.SRCALPHA)
+        panel_fill.fill((29, 27, 58, 222))
+        surface.blit(panel_fill, self.rect.topleft)
+        pygame.draw.rect(surface, self.accent, self.rect, 3, border_radius=13)
+        inner = self.rect.inflate(-9, -9)
+        pygame.draw.rect(surface, (174, 145, 196), inner, 1, border_radius=10)
+        if self.title:
+            title = title_font.render(self.title, True, UITheme.GOLD)
+            surface.blit(title, (self.rect.x + 14, self.rect.y + 9))
+
+
+class UIButton:
+    def __init__(self, key, text, rect, enabled=True, accent=None):
+        self.key = key
+        self.text = text
+        self.rect = pygame.Rect(rect)
+        self.enabled = enabled
+        self.accent = accent or UITheme.GOLD
+
+    def draw(self, surface, font):
+        hovered = self.enabled and self.rect.collidepoint(pygame.mouse.get_pos())
+        # 마우스 오버 시 흰색으로 변하지 않고 기존 보라색 계열을 살짝 밝힌다.
+        fill = (105, 78, 111) if hovered else ((91, 65, 93) if self.enabled else (57, 54, 69))
+        border = (232, 199, 137) if hovered else (self.accent if self.enabled else (103, 98, 115))
+        shadow_y = 2 if hovered else 4
+        pygame.draw.rect(surface, (17, 16, 32), self.rect.move(0, shadow_y), border_radius=10)
+        pygame.draw.rect(surface, fill, self.rect, border_radius=10)
+        pygame.draw.rect(surface, border, self.rect, 3 if hovered else 2, border_radius=10)
+        label = font.render(self.text, True, UITheme.TEXT if self.enabled else UITheme.MUTED)
+        surface.blit(label, label.get_rect(center=self.rect.center))
+
+
+class UICard:
+    """손패 카드: 상단 일러스트, 중앙 카드명, 하단 효과 설명."""
+    def __init__(self, card, rect, image=None, selected=False, enabled=True):
+        self.card = card
+        self.rect = pygame.Rect(rect)
+        self.image = image
+        self.selected = selected
+        self.enabled = enabled
+
+    def draw(self, surface, title_font=None, desc_font=None):
+        rect = self.rect
+        hovered = self.enabled and rect.collidepoint(pygame.mouse.get_pos())
+        base = (59, 51, 88) if self.selected else (48, 43, 72)
+        fill = tuple(min(255, c + 9) for c in base) if hovered else base
+        border = UITheme.GOLD if self.selected else ((205, 174, 225) if hovered else UITheme.BORDER)
+        pygame.draw.rect(surface, (15, 14, 30), rect.move(0, 3), border_radius=9)
+        pygame.draw.rect(surface, fill, rect, border_radius=9)
+        pygame.draw.rect(surface, border, rect, 3 if self.selected else (2 if hovered else 1), border_radius=9)
+
+        old_clip = surface.get_clip()
+        surface.set_clip(rect.inflate(-7, -6))
+
+        # 1) 카드 상단에 일러스트를 크게 표시한다.
+        image_area = pygame.Rect(rect.x + 8, rect.y + 7, rect.width - 16, 70)
+        if self.image is not None:
+            iw, ih = self.image.get_size()
+            scale = min(image_area.width / max(1, iw), image_area.height / max(1, ih))
+            size = (max(1, int(iw * scale)), max(1, int(ih * scale)))
+            icon = pygame.transform.smoothscale(self.image, size)
+            if not self.enabled:
+                icon = icon.copy()
+                icon.fill((125, 125, 140, 255), special_flags=pygame.BLEND_RGBA_MULT)
+            elif hovered:
+                icon = icon.copy()
+                icon.fill((14, 10, 3, 0), special_flags=pygame.BLEND_RGBA_ADD)
+            surface.blit(icon, icon.get_rect(center=image_area.center))
+
+        # 2) 일러스트 아래에 카드 이름을 표시한다.
+        title_area = pygame.Rect(rect.x + 5, rect.y + 79, rect.width - 10, 20)
+        title_size = 16
+        while title_size > 10:
+            font = pygame.font.SysFont("malgungothic", title_size, bold=True)
+            if font.size(self.card.name)[0] <= title_area.width:
+                break
+            title_size -= 1
+        title_font_fit = pygame.font.SysFont("malgungothic", title_size, bold=True)
+        title_color = UITheme.TEXT if self.enabled else UITheme.MUTED
+        title = title_font_fit.render(self.card.name, True, title_color)
+        surface.blit(title, title.get_rect(center=title_area.center))
+
+        # 3) 카드 하단에 실제 효과 설명을 최대 3줄로 표시한다.
+        desc_area = pygame.Rect(rect.x + 8, rect.y + 101, rect.width - 16, rect.height - 106)
+        desc_font_fit = pygame.font.SysFont("malgungothic", 10)
+        lines, current = [], ""
+        for char in self.card.description:
+            candidate = current + char
+            if current and desc_font_fit.size(candidate)[0] > desc_area.width:
+                lines.append(current)
+                current = char
+            else:
+                current = candidate
+        if current:
+            lines.append(current)
+        for line_no, line in enumerate(lines[:3]):
+            rendered = desc_font_fit.render(line, True, UITheme.MUTED if self.enabled else (135, 132, 148))
+            surface.blit(rendered, (desc_area.x, desc_area.y + line_no * 11))
+        surface.set_clip(old_clip)
+
+
+class GameUI:
+    """게임 상태와 분리된 화면 렌더러. 버튼 hitbox는 기존 Game 로직에 전달한다."""
+    def __init__(self):
+        self.asset_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+        self.images = {}
+        self.background = None
+        self._load_image("background", "backgrounds/castle.webp", (WIDTH, HEIGHT), alpha=False)
+        self.background = self.images.get("background")
+        # 말 4개의 외형을 각각 다르게 사용한다. 팀/말 번호에 따라 외형만 구분한다.
+        for team in ("blue", "red"):
+            for role in ("archer", "rogue", "mage", "warrior"):
+                self._load_image(f"{team}_{role}", f"pieces/{team}_{role}.png")
+        self._load_image("player1", "portraits/player1_king.png")
+        self._load_image("player2", "portraits/player2_wizard.png")
+        self._load_image("roll", "ui/roll_yut.png")
+        self._load_image("end_turn", "ui/turn_end.png")
+        self._load_image("use_card", "ui/card_use.png")
+        # 하단 보조 버튼: 활성/비활성 스프라이트를 각각 사용
+        self._load_image("draw_card", "ui/draw_card.png")
+        self._load_image("outer_path", "ui/outer_path.png")
+        self._load_image("diagonal_path", "ui/diagonal_path.png")
+        self._load_image("draw_card_disabled", "ui/draw_card_disabled.png")
+        self._load_image("outer_path_disabled", "ui/outer_path_disabled.png")
+        self._load_image("diagonal_path_disabled", "ui/diagonal_path_disabled.png")
+        self._load_image("sticks", "effects/yut_sticks.png")
+        # 실제 윷가락 이미지: 앞면(무늬 없음), 뒷면(X 표식)
+        self._load_image("yut_front", "effects/yut_stick_front.png")
+        self._load_image("yut_back", "effects/yut_stick_back.png")
+        self._load_image("wood_panel", "ui/wood_panel.png")
+        self._load_image("title_logo", "ui/clash_yutics_stencil.png")
+
+        # 실제 카드 정의에 등록된 18종의 일러스트만 불러온다.
+        self.card_images = {
+            effect: self._load_image(f"card_{effect}", f"cards/{effect}.png")
+            for effect in (
+                "exchange", "choose_roll", "mutual_capture", "curse", "zero",
+                "bus", "freeze", "sacrifice", "earthquake", "reverse",
+                "yutseung", "all_or_nothing", "steal", "random_box", "recoil",
+                "return", "jjokbak", "quake"
+            )
+        }
+
+        # 플레이어별 성 체력 단계 이미지: 인덱스 0~3은 체력 3~0
+        self.castle_images = {
+            0: [self._load_image(f"castle_p1_{i}", f"castles/player1_{i}.webp")
+                for i in range(4)],
+            1: [self._load_image(f"castle_p2_{i}", f"castles/player2_{i}.webp")
+                for i in range(4)],
+        }
+
+        # 실행 시 실제 사용 중인 리소스 경로와 로드 결과를 콘솔에 출력한다.
+        required_assets = ("background", "blue_piece", "red_piece", "player1", "player2",
+                           "roll", "end_turn", "use_card", "sticks",
+                           "draw_card", "outer_path", "diagonal_path")
+        missing = [key for key in required_assets if self.images.get(key) is None]
+        print(f"[카드 버튼 크기 및 타이틀 디자인 조정 v21] 실행 파일: {os.path.abspath(__file__)}")
+        print(f"[카드 버튼 크기 및 타이틀 디자인 조정 v21] 리소스 폴더: {self.asset_root}")
+        print("[카드 버튼 크기 및 타이틀 디자인 조정 v21] 이미지 로드: " + ("전체 성공" if not missing else "누락: " + ", ".join(missing)))
+
+        self.title_font = pygame.font.SysFont("malgungothic", 24, bold=True)
+        self.section_font = pygame.font.SysFont("malgungothic", 17, bold=True)
+        self.body_font = pygame.font.SysFont("malgungothic", 15)
+        self.small_font = pygame.font.SysFont("malgungothic", 13)
+        self.button_font = pygame.font.SysFont("malgungothic", 19, bold=True)
+        self.result_font = pygame.font.SysFont("malgungothic", 29, bold=True)
+
+    def _load_image(self, key, relative_path, size=None, alpha=True):
+        path = os.path.join(self.asset_root, relative_path)
+        try:
+            image = pygame.image.load(path)
+            image = image.convert_alpha() if alpha else image.convert()
+            if size:
+                image = pygame.transform.smoothscale(image, size)
+            self.images[key] = image
+            return image
+        except (pygame.error, OSError):
+            self.images[key] = None
+            return None
+
+    @staticmethod
+    def _fit_image(image, target_rect):
+        """이미지 원본 종횡비를 유지하며 대상 영역 안에 최대 크기로 배치한다."""
+        target_rect = pygame.Rect(target_rect)
+        iw, ih = image.get_size()
+        if iw <= 0 or ih <= 0 or target_rect.width <= 0 or target_rect.height <= 0:
+            return image, target_rect
+        scale = min(target_rect.width / iw, target_rect.height / ih)
+        size = (max(1, int(round(iw * scale))), max(1, int(round(ih * scale))))
+        fitted = pygame.transform.smoothscale(image, size)
+        return fitted, fitted.get_rect(center=target_rect.center)
+
+    def asset_button(self, game, key, image_key, rect, enabled=True):
+        rect = pygame.Rect(rect)
+        image = self.images.get(image_key)
+        hovered = enabled and rect.collidepoint(pygame.mouse.get_pos())
+        pressed = hovered and pygame.mouse.get_pressed()[0]
+        draw_area = rect.move(0, 2 if pressed else 0)
+        if image is not None:
+            scaled, image_rect = self._fit_image(image, draw_area)
+            if not enabled:
+                scaled = scaled.copy()
+                scaled.fill((115, 115, 125, 145), special_flags=pygame.BLEND_RGBA_MULT)
+            elif hovered:
+                scaled = scaled.copy()
+                # 원본 이미지의 색조를 유지하면서 따뜻한 금빛으로 아주 약하게 밝힌다.
+                scaled.fill((18, 12, 3, 0), special_flags=pygame.BLEND_RGBA_ADD)
+            game.screen.blit(scaled, image_rect)
+        else:
+            label = {"roll": "윷 던지기", "end_turn": "턴 종료", "use_card": "카드 사용"}.get(image_key, key)
+            UIButton(key, label, rect, enabled).draw(game.screen, self.button_font)
+        # 실제 표시된 이미지 영역과 클릭 판정을 일치시킨다.
+        game.buttons[key] = (image_rect if image is not None else rect, enabled)
+
+    def sprite_button(self, game, key, image_key, rect, enabled=True):
+        """라벨 포함 스프라이트를 원본 비율로 표시하고 패널 영역을 클릭 판정으로 사용한다."""
+        rect = pygame.Rect(rect)
+        hovered = enabled and rect.collidepoint(pygame.mouse.get_pos())
+        pressed = hovered and pygame.mouse.get_pressed()[0]
+        draw_area = rect.move(0, 2 if pressed else 0)
+        sprite_key = image_key if enabled else image_key + "_disabled"
+        image = self.images.get(sprite_key) or self.images.get(image_key)
+        if image is not None:
+            scaled, image_rect = self._fit_image(image, draw_area)
+            if hovered and enabled:
+                scaled = scaled.copy()
+                # 흰색 오버레이 대신 원래 픽셀 색을 살리는 은은한 금빛 밝기 효과.
+                scaled.fill((16, 10, 2, 0), special_flags=pygame.BLEND_RGBA_ADD)
+            game.screen.blit(scaled, image_rect)
+        else:
+            labels = {"draw_card": "카드 뽑기", "outer_path": "바깥길",
+                      "diagonal_path": "대각선 지름길"}
+            UIButton(key, labels.get(image_key, key), rect, enabled).draw(
+                game.screen, self.small_font)
+        # 스프라이트가 차지하는 실제 영역만 클릭되도록 해 여백 클릭을 방지한다.
+        game.buttons[key] = (image_rect if image is not None else rect, enabled)
+
+    def text(self, surface, value, pos, color=None, font=None):
+        surface.blit((font or self.body_font).render(str(value), True, color or UITheme.TEXT), pos)
+
+    def fit_text(self, surface, value, rect, color=None, font_name="malgungothic",
+                 max_size=24, min_size=12, bold=False, align="left"):
+        """지정된 사각형 안에 글자가 들어오도록 폰트 크기를 자동 조절한다."""
+        rect = pygame.Rect(rect)
+        text = str(value)
+        color = color or UITheme.TEXT
+        chosen = None
+        for size in range(max_size, min_size - 1, -1):
+            candidate = pygame.font.SysFont(font_name, size, bold=bold)
+            if candidate.size(text)[0] <= rect.width and candidate.get_height() <= rect.height:
+                chosen = candidate
+                break
+        if chosen is None:
+            chosen = pygame.font.SysFont(font_name, min_size, bold=bold)
+        rendered = chosen.render(text, True, color)
+        if align == "center":
+            target = rendered.get_rect(center=rect.center)
+        elif align == "right":
+            target = rendered.get_rect(midright=(rect.right, rect.centery))
+        else:
+            target = rendered.get_rect(midleft=(rect.left, rect.centery))
+        old_clip = surface.get_clip()
+        surface.set_clip(rect)
+        surface.blit(rendered, target)
+        surface.set_clip(old_clip)
+
+    def draw_yut_ledger(self, surface, game):
+        """실제 윷가락 앞/뒷면 스프라이트 4개와 족보 결과를 표시한다."""
+        panel = UILayout.RESULT
+        faces = getattr(game, "last_faces", None)
+
+        # 원본 픽셀아트의 비율을 유지하면서 4개를 가로로 배치한다.
+        stick_w, stick_h = 27, 66
+        gap = 18
+        total_w = stick_w * 4 + gap * 3
+        start_x = panel.x + (panel.width - total_w) // 2
+        top_y = panel.y + 27
+        front_img = self.images.get("yut_front")
+        back_img = self.images.get("yut_back")
+
+        for i in range(4):
+            x = start_x + i * (stick_w + gap)
+            if faces is None:
+                # 아직 던지지 않았거나 카드 효과로 윷가락 결과가 없는 경우
+                pygame.draw.rect(surface, (74, 67, 91),
+                                 pygame.Rect(x + 2, top_y + 3, stick_w - 4, stick_h - 6),
+                                 border_radius=5)
+                self.fit_text(surface, "?", pygame.Rect(x, top_y + 18, stick_w, 24),
+                              UITheme.MUTED, max_size=18, min_size=12,
+                              bold=True, align="center")
+                continue
+
+            image = back_img if faces[i] else front_img
+            if image is not None:
+                # 픽셀아트이므로 smoothscale 대신 scale을 사용해 픽셀 경계를 보존
+                scaled = pygame.transform.scale(image, (stick_w, stick_h))
+                surface.blit(scaled, (x, top_y))
+            else:
+                # 이미지 파일이 누락된 경우에만 기본 도형으로 대체
+                pygame.draw.rect(surface, (139, 83, 48) if faces[i] else (244, 207, 151),
+                                 pygame.Rect(x, top_y, stick_w, stick_h), border_radius=5)
+
+        if faces is None:
+            count_text = "앞면 -개   뒷면 -개"
+        else:
+            back_count = sum(1 for face in faces if face)
+            front_count = len(faces) - back_count
+            count_text = f"앞면 {front_count}개   뒷면 {back_count}개"
+
+        count_rect = pygame.Rect(panel.x + 8, panel.y + 94, panel.width - 16, 16)
+        self.fit_text(surface, count_text, count_rect, UITheme.TEXT,
+                      max_size=13, min_size=10, bold=True, align="center")
+        result_rect = pygame.Rect(panel.x + 8, panel.y + 111, panel.width - 16, 20)
+        self.fit_text(surface, game.get_roll_display(), result_rect, UITheme.GOLD,
+                      max_size=19, min_size=11, bold=True, align="center")
+
+    def draw_player(self, game, surface, rect, player, accent, is_current):
+        panel = UIPanel(rect, accent=accent)
+        panel.draw(surface, self.section_font, self.body_font)
+        self.text(surface, player.name + ("  ·  현재 차례" if is_current else ""),
+                  (rect.x + 14, rect.y + 12), UITheme.GOLD if is_current else UITheme.TEXT,
+                  self.section_font)
+        # 플레이어 프로필 이미지와 말 현황
+        portrait = self.images.get("player1" if player is game.players[0] else "player2")
+        if portrait is not None:
+            avatar = pygame.transform.smoothscale(portrait, (88, 88))
+            surface.blit(avatar, (rect.x + 8, rect.y + 43))
+        for i, piece in enumerate(player.pieces):
+            x = rect.x + 108 + i * 42
+            y = rect.y + 77
+            token = self.images.get("blue_piece" if player is game.players[0] else "red_piece")
+            if token is not None:
+                surface.blit(pygame.transform.smoothscale(token, (29, 29)),
+                             (x - 14, y - 14))
+            else:
+                pygame.draw.circle(surface, accent, (x, y), 13)
+            status = "완" if piece.finished else ("대기" if not piece.started else "진행")
+            self.text(surface, status, (x - 14, y + 19), UITheme.MUTED, self.small_font)
+            if piece.statuses and not piece.finished:
+                self.text(surface, "/".join(piece.statuses.values())[:4],
+                          (x - 16, rect.y + 112), UITheme.GOLD, self.small_font)
+            if is_current:
+                hit = pygame.Rect(x - 18, rect.y + 48, 36, 82)
+                enabled = (not piece.finished and game.phase in ("action", "select_move"))
+                game.buttons[f"piece_{i}"] = (hit, enabled)
+
+    def draw_card_tooltip(self, surface, card, anchor_rect):
+        """마우스를 올린 카드의 설명을 화면 안쪽에 줄바꿈해 표시한다."""
+        max_w, box_h = 228, 76
+        box_w = min(max_w, UILayout.ACTION.width - 20)
+        x = max(10, min(anchor_rect.centerx - box_w // 2, WIDTH - box_w - 10))
+        # 카드 위쪽에 표시하되 화면 상단을 넘지 않도록 보정
+        y = max(8, min(anchor_rect.y - box_h - 8, HEIGHT - box_h - 8))
+        box = pygame.Rect(x, y, box_w, box_h)
+        pygame.draw.rect(surface, (18, 16, 36), box.move(0, 3), border_radius=10)
+        pygame.draw.rect(surface, (43, 35, 67), box, border_radius=10)
+        pygame.draw.rect(surface, UITheme.BORDER, box, 2, border_radius=10)
+
+        title_font = pygame.font.SysFont("malgungothic", 15, bold=True)
+        title = title_font.render(card.name, True, UITheme.TEXT)
+        old_clip = surface.get_clip()
+        surface.set_clip(box.inflate(-12, -8))
+        surface.blit(title, (box.x + 10, box.y + 7))
+
+        desc_font = pygame.font.SysFont("malgungothic", 12)
+        max_text_w = box.width - 20
+        lines = []
+        current = ""
+        for char in card.description:
+            test = current + char
+            if current and desc_font.size(test)[0] > max_text_w:
+                lines.append(current)
+                current = char
+            else:
+                current = test
+        if current:
+            lines.append(current)
+        for idx, line in enumerate(lines[:3]):
+            surface.blit(desc_font.render(line, True, UITheme.MUTED),
+                         (box.x + 10, box.y + 31 + idx * 14))
+        surface.set_clip(old_clip)
+
+    def draw_castle(self, game, player_index):
+        """플레이어 성을 체력에 맞춰 표시하고 피해 직후 짧게 흔든다."""
+        health = game.castle_health[player_index]
+        stage = max(0, min(3, 3 - health))
+        image = self.castle_images[player_index][stage]
+        if image is None:
+            return
+        # 단계별 원본의 투명 여백을 잘라 실제 성 크기를 일정하게 맞춘다.
+        visible = image.get_bounding_rect()
+        if visible.width and visible.height:
+            image = image.subsurface(visible).copy()
+
+        # 성 이미지는 양쪽 여백에 배치해 윷판과 기존 패널을 가리지 않는다.
+        # 기존보다 크게 확대해 양쪽 성이 화면에서 더 뚜렷하게 보이도록 배치한다.
+        # 좌우 가장자리에 고정해 중앙 윷판과 하단 조작 패널을 최대한 피한다.
+        target = pygame.Rect(18 if player_index == 0 else 1137, 195, 205, 355)
+        scaled, rect = self._fit_image(image, target)
+
+        # 피해를 입은 직후 약 0.45초 동안 감쇠하는 흔들림
+        elapsed = (pygame.time.get_ticks() - game.castle_shake_started[player_index]) / 1000.0
+        shake_duration = 0.48
+        if 0 <= elapsed < shake_duration:
+            decay = 1.0 - elapsed / shake_duration
+            strength = game.castle_shake_strength[player_index] * decay
+            phase = elapsed * 2 * math.pi * 17
+            dx = int(math.sin(phase) * strength)
+            dy = int(math.cos(phase * 0.72) * strength * 0.28)
+            rect.move_ip(dx, dy)
+
+        game.screen.blit(scaled, rect)
+
+
+    def draw(self, game):
+        surface = game.screen
+        if self.background is not None:
+            surface.blit(self.background, (0, 0))
+            # 배경이 화려해도 글자와 보드가 잘 보이도록 전체에 얇은 남색 오버레이 적용
+            shade = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+            shade.fill((12, 12, 38, 24))
+            surface.blit(shade, (0, 0))
+        else:
+            surface.fill(UITheme.BACKGROUND)
+        game.buttons = {}
+
+        # 상단 타이틀: 투명 배경의 노란색 스텐실 스타일 로고만 표시한다.
+        title_logo = self.images.get("title_logo")
+        if title_logo is not None:
+            logo_rect = title_logo.get_rect(center=(680, 39))
+            surface.blit(title_logo, logo_rect)
+
+        self.draw_player(game, surface, UILayout.PLAYER, game.players[0],
+                         UITheme.BLUE, game.turn == 0)
+        self.draw_player(game, surface, UILayout.OPPONENT, game.players[1],
+                         UITheme.RED, game.turn == 1)
+
+        # 각 플레이어의 성은 말이 완주할 때마다 한 단계씩 파괴된다.
+        self.draw_castle(game, 0)
+        self.draw_castle(game, 1)
+
+        # 윷판은 별도 Board 컴포넌트가 그리고, 말은 Game 로직에서 위치만 전달한다.
+        game.board.draw(surface)
+        for player in game.players:
+            for piece in player.pieces:
+                game.draw_piece(piece, -8 if player is game.players[0] else 8)
+
+        # 현재 플레이어의 말을 윷판 위에서도 직접 선택할 수 있도록 hitbox를 등록한다.
+        # 손패 대상 선택 단계에서는 기존 대상 목록이 우선한다.
+        if game.phase in ("action", "select_move"):
+            for piece in game.current.pieces:
+                if piece.finished:
+                    continue
+                if not piece.started:
+                    px, py = game._piece_staging_position(piece)
+                else:
+                    px, py = UILayout.board_point(piece.position)
+                    group = game.get_stacked_pieces(piece)
+                    idx = group.index(piece)
+                    layouts = {
+                        1: [(0, 0)],
+                        2: [(-9, 0), (9, 0)],
+                        3: [(-9, -7), (9, -7), (0, 9)],
+                        4: [(-9, -8), (9, -8), (-9, 9), (9, 9)],
+                    }
+                    dx, dy = layouts.get(min(len(group), 4), layouts[4])[idx]
+                    px += dx
+                    py += dy
+                px += -8 if game.current is game.players[0] else 8
+                hit = pygame.Rect(px - 19, py - 19, 38, 38)
+                game.buttons[f"piece_{piece.number}"] = (
+                    hit, game.phase in ("action", "select_move")
+                )
+
+        # 우측 게임 진행 상황 패널은 요청에 따라 제거했습니다.
+
+        # 좌측 하단 윷 족보: 윷가락 4개의 앞/뒷면을 각각 시각화한다.
+        UIPanel(UILayout.RESULT, "윷 족보", UITheme.GOLD).draw(
+            surface, self.section_font, self.body_font)
+        self.draw_yut_ledger(surface, game)
+
+        # 오른쪽 하단: 이미지형 윷 던지기 / 턴 종료 버튼
+        # 버튼 이미지와 hitbox를 같은 rect로 관리해 표시 위치와 클릭 위치가 어긋나지 않게 한다.
+        UIPanel(UILayout.THROW, accent=UITheme.GOLD).draw(
+            surface, self.section_font, self.body_font)
+        # 원본 이미지 비율(2:1)을 유지하면서 오른쪽 패널을 세로로 넉넉하게 사용한다.
+        # 가로로 작게 나란히 놓는 대신, 두 버튼을 위아래로 배치해 시인성을 높인다.
+        button_w = min(190, UILayout.THROW.width - 28)
+        button_h = button_w // 2
+        button_gap = 3
+        stack_h = button_h * 2 + button_gap
+        first_x = UILayout.THROW.centerx - button_w // 2
+        first_y = UILayout.THROW.centery - stack_h // 2
+        throw_button = pygame.Rect(first_x, first_y, button_w, button_h)
+        end_button = pygame.Rect(first_x, first_y + button_h + button_gap,
+                                 button_w, button_h)
+        self.asset_button(game, "roll", "roll", throw_button,
+                          game.phase in ("action", "throw") and not game.active_vfx)
+        self.asset_button(game, "end_turn", "end_turn", end_button,
+                          game.phase == "action" and not game.active_vfx)
+
+        # 하단 행동/카드 영역
+        UIPanel(UILayout.ACTION, accent=UITheme.BORDER).draw(
+            surface, self.section_font, self.body_font)
+
+        if game.phase == "card_target":
+            opponent = game.players[1 - game.turn]
+            self.text(surface, "대상으로 지정할 말을 선택하세요.",
+                      (UILayout.ACTION.x + 15, UILayout.ACTION.y + 34),
+                      UITheme.TEXT, self.body_font)
+            # 내 말 / 상대 말 목록을 각각 한 줄로 배치한다.
+            # 대상 선택 중에는 아래쪽 카드 뽑기·경로 버튼을 그리지 않아 겹침을 방지한다.
+            target_gap = 7
+            target_left = UILayout.ACTION.x + 15
+            target_width = (UILayout.ACTION.width - 30 - target_gap * 3) // 4
+            own_y = UILayout.ACTION.y + 78
+            enemy_y = UILayout.ACTION.y + 125
+            for i, piece in enumerate(game.current.pieces):
+                rect = pygame.Rect(target_left + i * (target_width + target_gap),
+                                   own_y, target_width, 27)
+                enabled = piece.started and not piece.finished
+                UIButton(f"target_own_{i}", f"내 말 {i+1}", rect, enabled,
+                         UITheme.BLUE).draw(surface, self.small_font)
+                game.buttons[f"target_own_{i}"] = (rect, enabled)
+            for i, piece in enumerate(opponent.pieces):
+                rect = pygame.Rect(target_left + i * (target_width + target_gap),
+                                   enemy_y, target_width, 27)
+                enabled = piece.started and not piece.finished
+                UIButton(f"target_enemy_{i}", f"상대 말 {i+1}", rect, enabled,
+                         UITheme.RED).draw(surface, self.small_font)
+                game.buttons[f"target_enemy_{i}"] = (rect, enabled)
+            cancel = pygame.Rect(UILayout.ACTION.right - 88, UILayout.ACTION.y + 7, 72, 24)
+            UIButton("target_cancel", "취소", cancel, True).draw(surface, self.small_font)
+            game.buttons["target_cancel"] = (cancel, True)
+        else:
+            # 카드 선택은 왼쪽, 이미지형 카드 사용 버튼은 오른쪽에 분리
+            card_w, card_h, gap = 128, 140, 8
+            start_x = UILayout.ACTION.x + 14
+            for i, card in enumerate(game.current.hand[:5]):
+                rect = pygame.Rect(start_x + i * (card_w + gap),
+                                   UILayout.ACTION.y + 48, card_w, card_h)
+                UICard(card, rect, self.card_images.get(card.effect),
+                       card is game.selected_card, game.phase == "action").draw(
+                           surface, self.section_font, self.small_font)
+                game.buttons[f"card_{i}"] = (rect, game.phase == "action")
+            # 카드 조작 버튼은 카드 줄과 분리된 오른쪽 전용 열에 배치한다.
+            # 카드 사용 버튼은 오른쪽 열 위쪽으로 조금 올려 배치한다.
+            right_column_w = 140
+            right_column_x = UILayout.ACTION.right - 12 - right_column_w
+            use_y = UILayout.ACTION.y + 10
+            use_rect = pygame.Rect(right_column_x, use_y, right_column_w, 75)
+            self.asset_button(game, "use", "use_card", use_rect,
+                              game.phase == "action" and game.selected_card is not None)
+
+        # 카드 대상 선택 중에는 보조 버튼을 그리지 않아 대상 버튼과 겹치지 않게 한다.
+        if game.phase != "card_target":
+            # 카드 뽑기는 카드 사용 버튼과 같은 배치 크기로 만든다.
+            right_column_w = 140
+            right_column_x = UILayout.ACTION.right - 12 - right_column_w
+            draw_y = UILayout.ACTION.y + 87
+            draw_rect = pygame.Rect(right_column_x, draw_y, right_column_w, 75)
+            self.sprite_button(game, "draw", "draw_card", draw_rect,
+                               game.phase == "draw")
+
+            # 경로 버튼은 기존보다 아주 조금 키우고 원본 종횡비를 유지한다.
+            route_h = 27
+            route_gap = 8
+            outer_img = self.images.get("outer_path")
+            short_img = self.images.get("diagonal_path")
+            def width_for(image, fallback_ratio=2.4):
+                ratio = (image.get_width() / image.get_height()) if image else fallback_ratio
+                return int(round(route_h * ratio))
+            outer_w = width_for(outer_img)
+            short_w = width_for(short_img)
+            pair_w = outer_w + route_gap + short_w
+            route_x = right_column_x + (right_column_w - pair_w) // 2
+            route_y = UILayout.ACTION.y + 165
+            outer_rect = pygame.Rect(route_x, route_y, outer_w, route_h)
+            short_rect = pygame.Rect(route_x + outer_w + route_gap,
+                                     route_y, short_w, route_h)
+            self.sprite_button(game, "route_outer", "outer_path", outer_rect,
+                               game.phase == "select_route")
+            self.sprite_button(game, "route_shortcut", "diagonal_path", short_rect,
+                               game.phase == "select_route")
+
+        # 현재 단계 안내는 하단 중앙 패널에 짧게 표시
+        if game.phase != "card_target":
+            instruction = game.get_next_action_message()
+            instruction_rect = pygame.Rect(
+                UILayout.ACTION.x + 15, UILayout.ACTION.y + 8,
+                UILayout.ACTION.width - 185, 26
+            )
+            self.fit_text(surface, instruction, instruction_rect,
+                          UITheme.MUTED, max_size=13, min_size=10)
+        if game.phase == "game_over":
+            # 게임 종료 시 화면 전체를 차분한 회색으로 물들여 플레이 종료를 분명히 알린다.
+            veil = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+            veil.fill((150, 150, 150, 188))
+            surface.blit(veil, (0, 0))
+
+            winner_name = game.winner.name if game.winner else "승리자"
+            banner = pygame.Rect(300, 245, 760, 278)
+            panel = pygame.Surface(banner.size, pygame.SRCALPHA)
+            panel.fill((38, 38, 42, 238))
+            surface.blit(panel, banner.topleft)
+            pygame.draw.rect(surface, (255, 211, 64), banner, 5, border_radius=22)
+            pygame.draw.rect(surface, (255, 239, 164), banner.inflate(-14, -14), 2, border_radius=17)
+
+            headline_font = pygame.font.SysFont("malgungothic", 48, bold=True)
+            winner_font = pygame.font.SysFont("malgungothic", 42, bold=True)
+            detail_font = pygame.font.SysFont("malgungothic", 20, bold=True)
+            yellow = (255, 220, 72)
+            headline = headline_font.render("게임이 종료되었습니다", True, yellow)
+            winner_line = winner_font.render(f"{winner_name} 승리!", True, yellow)
+            detail_text = ("상대 성이 함락되었습니다." if any(hp <= 0 for hp in game.castle_health)
+                           else "모든 말이 완주했습니다.")
+            detail = detail_font.render(detail_text, True, (255, 235, 155))
+
+            surface.blit(headline, headline.get_rect(center=(banner.centerx, banner.y + 73)))
+            surface.blit(winner_line, winner_line.get_rect(center=(banner.centerx, banner.y + 151)))
+            surface.blit(detail, detail.get_rect(center=(banner.centerx, banner.y + 218)))
+        if game.active_vfx:
+            game.active_vfx.draw(surface, game.font)
+        pygame.display.flip()
+
+
+
+
+# -----------------------------
+# 오디오 시스템: 카드 효과음과 메인 BGM
+# -----------------------------
+CARD_EFFECT_SOUNDS = {
+    "exchange": "Teleport",
+    "choose_roll": "Decision2",
+    "mutual_capture": "Absorb1",
+    "curse": "Devil1",
+    "zero": "Buzzer1",
+    "bus": "Wind1",
+    "freeze": "Ice3",
+    "sacrifice": "Explosion2",
+    "earthquake": "Earth5",
+    "reverse": "Wind2",
+    "yutseung": "Thunder2",
+    "all_or_nothing": "Confuse",
+    "steal": "Absorb2",
+    "random_box": "Chest1",
+    "recoil": "Blow3",
+    "return": "Teleport",
+    "jjokbak": "Disappointment",
+    "quake": "Earth3",
+}
+
+
+class GameAudio:
+    """오디오 파일이 없거나 믹서 초기화에 실패해도 게임 진행을 막지 않는다."""
+    def __init__(self, asset_root):
+        self.root = os.path.join(asset_root, "audio")
+        self.sounds = {}
+        self.enabled = False
+        try:
+            if not pygame.mixer.get_init():
+                pygame.mixer.init()
+            pygame.mixer.set_num_channels(16)
+            self.enabled = True
+            se_root = os.path.join(self.root, "se")
+            for filename in set(CARD_EFFECT_SOUNDS.values()) | {
+                "Cursor1", "Item1", "Move1", "Jump1", "Damage3",
+                "Collapse4", "Victory1", "Defeat1", "Fanfare1"
+            }:
+                path = os.path.join(se_root, filename + ".ogg")
+                if os.path.isfile(path):
+                    self.sounds[filename] = pygame.mixer.Sound(path)
+            self.music_path = os.path.join(self.root, "bgm", "2000_Town3.ogg")
+        except (pygame.error, OSError):
+            self.enabled = False
+            self.music_path = None
+
+    def play_se(self, name, volume=0.75):
+        if not self.enabled:
+            return
+        sound = self.sounds.get(name)
+        if sound is None:
+            return
+        try:
+            sound.set_volume(volume)
+            channel = pygame.mixer.find_channel(True)
+            if channel:
+                channel.play(sound)
+        except pygame.error:
+            pass
+
+    def play_card_effect(self, effect):
+        self.play_se(CARD_EFFECT_SOUNDS.get(effect, "Magic1"), 0.82)
+
+    def start_main_bgm(self):
+        if not self.enabled or not self.music_path or not os.path.isfile(self.music_path):
+            return
+        try:
+            pygame.mixer.music.load(self.music_path)
+            pygame.mixer.music.set_volume(0.42)
+            pygame.mixer.music.play(-1)
+        except pygame.error:
+            pass
+
+class Game:
+    def __init__(self):
+        pygame.init()
+        pygame.display.set_caption("Clash Yutics")
+        self.screen = pygame.display.set_mode((WIDTH, HEIGHT))
+        self.clock = pygame.time.Clock()
+        self.ui = GameUI()
+        self.audio = GameAudio(self.ui.asset_root)
+        self.title_background = None
+        self.start_button_image = None
+        try:
+            self.title_background = pygame.image.load(
+                os.path.join(self.ui.asset_root, "ui", "title_background.webp")
+            ).convert()
+            self.start_button_image = pygame.image.load(
+                os.path.join(self.ui.asset_root, "ui", "start_button.png")
+            ).convert_alpha()
+        except (pygame.error, OSError):
+            self.title_background = None
+            self.start_button_image = None
+        # 시작 버튼을 누르면 사용자가 제공한 완성형 만화 페이지를
+        # 원본 레이아웃 그대로 한 화면에 조립하는 인트로를 재생한다.
+        self.intro_panels = []
+        self.intro_panel_source_rects = [
+            pygame.Rect(0, 0, 682, 183),       # 1: 상단 전장 소개
+            pygame.Rect(0, 183, 682, 227),     # 2: 출정 장면
+            pygame.Rect(0, 410, 682, 268),     # 3: 첫 윷 던지기
+            pygame.Rect(0, 678, 560, 346),     # 4: 아래쪽 큰 장면(슬로건 영역 제외)
+            pygame.Rect(560, 678, 122, 252),   # 5: 오른쪽 세로형 윷 컷
+        ]
+        self.intro_stamp_source_rect = pygame.Rect(420, 930, 262, 94)
+        self.intro_page_size = (682, 1024)
+        self.intro_stamp = None
+        try:
+            comic_page = pygame.image.load(
+                os.path.join(self.ui.asset_root, "intro", "comic_page.webp")
+            ).convert()
+            for index, source_rect in enumerate(self.intro_panel_source_rects):
+                if index < 3:
+                    self.intro_panels.append(
+                        comic_page.subsurface(source_rect).copy()
+                    )
+                elif index == 3:
+                    # 마지막 검은 슬로건이 4번째 컷에 미리 노출되지 않도록
+                    # 아래쪽 큰 컷을 투명한 L자 형태로 구성한다.
+                    panel = pygame.Surface((560, 346), pygame.SRCALPHA)
+                    panel.blit(comic_page.subsurface(pygame.Rect(0, 678, 560, 252)), (0, 0))
+                    panel.blit(comic_page.subsurface(pygame.Rect(0, 930, 420, 94)), (0, 252))
+                    self.intro_panels.append(panel)
+                else:
+                    self.intro_panels.append(
+                        comic_page.subsurface(source_rect).copy()
+                    )
+            stamp_rect = self.intro_stamp_source_rect.clip(comic_page.get_rect())
+            self.intro_stamp = comic_page.subsurface(stamp_rect).copy()
+        except (pygame.error, OSError):
+            self.intro_panels = [None] * 5
+            self.intro_stamp = None
+        self.intro_started = None
+        self.intro_panel_interval_ms = 3200
+        self.intro_enter_ms = 900
+        self.intro_read_hold_ms = 4000
+        self.intro_stamp_ms = 850
+        self.intro_stamp_hold_ms = 3500
+        self.screen_state = "title"
+        self.title_transition_started = None
+        self.start_button_rect = pygame.Rect(0, 0, 430, 117)
+        self.start_button_rect.center = (WIDTH // 2, 646)
+        self.font = pygame.font.SysFont("malgungothic", 22)
+        self.small_font = pygame.font.SysFont("malgungothic", 16)
+        self.board = Board()
+        self.players = [Player("플레이어 1", BLUE), Player("플레이어 2", RED)]
+        # 성은 각 플레이어의 생명력이다. 말 한 개 완주 시 상대 성 체력 -1.
+        self.castle_health = [3, 3]
+        self.castle_shake_started = [-10000, -10000]
+        self.castle_shake_strength = [0.0, 0.0]
+        self.winner = None
+        self.turn = 0
+        self.phase = "draw"  # draw -> action -> throw -> select_move
+        self.selected_piece = None
+        self.selected_card = None
+        self.take_shortcut = False
+        self.last_result = "게임 시작! 카드를 뽑으세요."
+        self.last_roll = None
+        # 마지막 실제 윷 던지기 결과: True=뒷면, False=앞면
+        self.last_faces = None
+        self.forced_roll = None
+        self.roll_modifier = {0: 0, 1: 0}
+        self.zero_next = {0: False, 1: False}
+        self.freeze_next = {0: set(), 1: set()}
+        self.reverse_next = {0: set(), 1: set()}
+        self.yutseung_next = {0: False, 1: False}
+        self.all_or_nothing_next = {0: False, 1: False}
+        self.jjokbak_next = {0: False, 1: False}
+        self.skip_next_turn = {0: False, 1: False}
+        self.running = True
+        self.buttons = {}
+        self.active_vfx = None
+        self.pending_card_use = None
+        self.target_card = None
+        self.target_first_piece = None
+        self.target_step = 0
+        self.pending_route_piece = None
+        # 말의 실제 논리 위치는 즉시 갱신하고, 렌더링 좌표만 경로를 따라 보간한다.
+        self.piece_animations = {}
+        self.piece_animation_step_ms = 145
+
+    @property
+    def current(self):
+        return self.players[self.turn]
+
+    def draw_text(self, text, x, y, color=DARK, font=None):
+        font = font or self.font
+        self.screen.blit(font.render(text, True, color), (x, y))
+
+    def make_button(self, key, text, rect, enabled=True):
+        color = (225, 215, 190) if enabled else (205, 202, 195)
+        pygame.draw.rect(self.screen, color, rect, border_radius=8)
+        pygame.draw.rect(self.screen, DARK, rect, 2, border_radius=8)
+        label = self.small_font.render(text, True, DARK)
+        self.screen.blit(label, label.get_rect(center=pygame.Rect(rect).center))
+        self.buttons[key] = (pygame.Rect(rect), enabled)
+
+    def get_stacked_pieces(self, piece):
+        """같은 편의 말 중 같은 발판에 업혀 있는 말들을 반환한다."""
+        if piece.finished or not piece.started:
+            return [piece]
+        return [
+            other for other in piece.owner.pieces
+            if not other.finished and other.started
+            and other.position == piece.position
+        ]
+
+    def _piece_staging_position(self, piece):
+        """미출발 말을 출발 발판 옆 대기 구역에 서로 겹치지 않게 배치한다."""
+        # 화면 오른쪽의 여백을 사용한다. 파랑 팀은 윗줄, 빨강 팀은 아랫줄.
+        # 캐릭터 스프라이트가 커져도 출발 발판 위에 8개가 겹치지 않는다.
+        team_row = 0 if piece.owner is self.players[0] else 1
+        x_positions = (930, 977, 1024, 1071)
+        y_positions = (462, 520)
+        return (x_positions[piece.number % 4], y_positions[team_row])
+
+    @staticmethod
+    def _animation_screen_point(node):
+        """애니메이션 경로는 보드 노드명 또는 화면 좌표 튜플을 받을 수 있다."""
+        if isinstance(node, tuple):
+            return node
+        return UILayout.board_point(node)
+
+    def _piece_visual_position(self, piece):
+        """이동 중인 말의 화면 좌표를 경로 노드 사이에서 보간한다."""
+        animation = self.piece_animations.get(piece)
+        if not animation:
+            if not piece.started:
+                return self._piece_staging_position(piece)
+            return UILayout.board_point(piece.position)
+        nodes = animation["nodes"]
+        elapsed = max(0, pygame.time.get_ticks() - animation["started"])
+        step_ms = animation["step_ms"]
+        segment = elapsed // step_ms
+        if segment >= len(nodes) - 1:
+            self.piece_animations.pop(piece, None)
+            if piece.finished:
+                return None
+            if not piece.started:
+                return self._piece_staging_position(piece)
+            return UILayout.board_point(piece.position)
+        fraction = (elapsed % step_ms) / float(step_ms)
+        x1, y1 = self._animation_screen_point(nodes[segment])
+        x2, y2 = self._animation_screen_point(nodes[segment + 1])
+        return (int(x1 + (x2 - x1) * fraction), int(y1 + (y2 - y1) * fraction))
+
+    def _start_piece_animation(self, pieces, nodes):
+        if len(nodes) < 2:
+            return
+        animation = {
+            "nodes": list(nodes),
+            "started": pygame.time.get_ticks(),
+            "step_ms": self.piece_animation_step_ms,
+        }
+        for member in pieces:
+            self.piece_animations[member] = animation.copy()
+
+    def _has_active_piece_animation(self):
+        now = pygame.time.get_ticks()
+        for piece, animation in list(self.piece_animations.items()):
+            if now - animation["started"] >= (len(animation["nodes"]) - 1) * animation["step_ms"]:
+                self.piece_animations.pop(piece, None)
+        return bool(self.piece_animations)
+
+    def draw_piece(self, piece, offset=0):
+        animation = self.piece_animations.get(piece)
+        if piece.finished and not animation:
+            return
+        visual_position = self._piece_visual_position(piece)
+        if visual_position is None:
+            return
+        draw_x, draw_y = visual_position
+        group = self.get_stacked_pieces(piece) if not piece.finished else [piece]
+        group_index = group.index(piece) if piece in group else 0
+        layouts = {
+            1: [(0, 0)],
+            2: [(-9, 0), (9, 0)],
+            3: [(-9, -7), (9, -7), (0, 9)],
+            4: [(-9, -8), (9, -8), (-9, 9), (9, 9)],
+        }
+        dx, dy = layouts.get(min(len(group), 4), layouts[4])[group_index]
+        draw_x += offset + dx
+        draw_y += dy
+
+        # 팀별 네 캐릭터를 번호에 대응시킨다: 궁수, 도적, 마법사, 전사.
+        team = "blue" if piece.owner is self.players[0] else "red"
+        role = ("archer", "rogue", "mage", "warrior")[piece.number % 4]
+        sprite = self.ui.images.get(f"{team}_{role}")
+        if sprite is not None:
+            scale = 0.17 if len(group) <= 1 else 0.145
+            token_w = max(20, int(sprite.get_width() * scale))
+            token_h = max(24, int(sprite.get_height() * scale))
+            token_image = pygame.transform.scale(sprite, (token_w, token_h))
+            self.screen.blit(token_image, token_image.get_rect(midbottom=(draw_x, draw_y + 13)))
+        else:
+            pygame.draw.circle(self.screen, piece.owner.color, (draw_x, draw_y), 13)
+            pygame.draw.circle(self.screen, (255, 245, 225), (draw_x, draw_y), 13, 2)
+        if piece.shield:
+            pygame.draw.circle(self.screen, GREEN, (draw_x, draw_y), 18, 2)
+            pygame.draw.circle(self.screen, (175, 255, 195), (draw_x, draw_y), 21, 1)
+        if piece.statuses:
+            labels = list(piece.statuses.values())
+            badge_font = pygame.font.SysFont("malgungothic", 10, bold=True)
+            for status_index, label in enumerate(labels[:2]):
+                badge = badge_font.render(label, True, (255, 250, 235))
+                badge_rect = badge.get_rect(midbottom=(draw_x, draw_y - 16 - status_index * 13))
+                bg_rect = badge_rect.inflate(8, 4)
+                pygame.draw.rect(self.screen, (75, 43, 92), bg_rect, border_radius=5)
+                pygame.draw.rect(self.screen, (220, 190, 245), bg_rect, 1, border_radius=5)
+                self.screen.blit(badge, badge_rect)
+        if piece is self.selected_piece:
+            pygame.draw.circle(self.screen, UITheme.GOLD, (draw_x, draw_y), 21, 3)
+
+    def describe_position(self, node):
+        """내부 노드 코드를 사람이 읽기 쉬운 한국어 위치로 변환한다."""
+        names = {
+            "BR": "출발점 / 도착점",
+            "R1": "오른쪽 변 첫 번째 칸",
+            "R2": "오른쪽 변 두 번째 칸",
+            "R3": "오른쪽 변 세 번째 칸",
+            "R4": "오른쪽 변 네 번째 칸",
+            "TR": "오른쪽 위 모서리",
+            "T1": "위쪽 변 첫 번째 칸",
+            "T2": "위쪽 변 두 번째 칸",
+            "T3": "위쪽 변 세 번째 칸",
+            "T4": "위쪽 변 네 번째 칸",
+            "TL": "왼쪽 위 모서리",
+            "L1": "왼쪽 변 첫 번째 칸",
+            "L2": "왼쪽 변 두 번째 칸",
+            "L3": "왼쪽 변 세 번째 칸",
+            "L4": "왼쪽 변 네 번째 칸",
+            "BL": "왼쪽 아래 모서리",
+            "B1": "아래쪽 변 첫 번째 칸",
+            "B2": "아래쪽 변 두 번째 칸",
+            "B3": "아래쪽 변 세 번째 칸",
+            "B4": "아래쪽 변 네 번째 칸",
+            "C": "중앙 교차점",
+            "D1A": "왼쪽 위-오른쪽 아래 대각선 첫 번째 칸",
+            "D1B": "왼쪽 위-오른쪽 아래 대각선 두 번째 칸",
+            "D1C": "오른쪽 아래 방향 대각선 첫 번째 칸",
+            "D1D": "오른쪽 아래 방향 대각선 두 번째 칸",
+            "D2A": "오른쪽 위-왼쪽 아래 대각선 첫 번째 칸",
+            "D2B": "오른쪽 위-왼쪽 아래 대각선 두 번째 칸",
+            "D2C": "왼쪽 아래 방향 대각선 첫 번째 칸",
+            "D2D": "왼쪽 아래 방향 대각선 두 번째 칸",
+        }
+        if node == START_POS:
+            return names["BR"]
+        return names.get(node, "위치 확인 중")
+
+
+###독자코드 + AI로 깔끔하게 정리
+
+    
+    def get_next_action_message(self):
+        """현재 게임 단계에 맞춰 플레이어가 할 일을 안내한다."""
+        if self.phase == "draw":
+            return "다음 행동: [카드 뽑기] 버튼을 눌러 카드를 뽑으세요."
+        if self.phase == "action":
+            if self.selected_card:
+                return f"다음 행동: 선택한 [{self.selected_card.name}] 카드를 사용하거나 윷을 던지세요."
+            return "다음 행동: 카드를 선택해 사용하거나 [윷 던지기]를 누르세요."
+        if self.phase == "throw":
+            return "다음 행동: [윷 던지기] 버튼을 누르세요."
+        if self.phase == "select_route":
+            return "다음 행동: 모서리에서 바깥길 또는 대각선 지름길을 선택하세요."
+        if self.phase == "card_target":
+            return "다음 행동: 카드 효과를 적용할 말을 오른쪽 목록에서 선택하세요."
+        if self.phase == "select_move":
+            if getattr(self, 'pending_steps', 0) == 0:
+                return "다음 행동: 이동할 필요가 없습니다. 턴이 정리됩니다."
+            if getattr(self, 'pending_steps', 0) < 0:
+                return "다음 행동: 뒤로 이동할 말을 선택하세요."
+            return f"다음 행동: 이동할 말을 선택하세요. 선택한 말이 {getattr(self, 'pending_steps', 0)}칸 이동합니다."
+        if self.phase == "choose_roll":
+            return "다음 행동: 키보드 숫자 1~5를 눌러 도·개·걸·윷·모를 선택하세요."
+        return "다음 행동: 화면의 안내를 따라 진행하세요."
+
+    def get_roll_display(self):
+        """최근 윷 결과를 큰 글씨로 보여준다."""
+        if self.last_roll is None:
+            return "아직 윷을 던지지 않았습니다."
+        if self.last_roll == "0":
+            return "낙  ·  0칸"
+        if self.last_roll == "빽도":
+            return "빽도  ·  뒤로 이동"
+        steps = {"도": 1, "개": 2, "걸": 3, "윷": 4, "모": 5}
+        if self.last_roll in steps:
+            return f"{self.last_roll}  ·  {steps[self.last_roll]}칸"
+        return str(self.last_roll)
+
+    def _fit_intro_image(self, image, max_width, max_height):
+        iw, ih = image.get_size()
+        scale = min(max_width / max(1, iw), max_height / max(1, ih))
+        return pygame.transform.smoothscale(
+            image, (max(1, int(iw * scale)), max(1, int(ih * scale)))
+        )
+
+    def _intro_layout(self):
+        """세로형 완성 만화 페이지를 16:9 화면 중앙에 원본 비율로 배치."""
+        page_w, page_h = self.intro_page_size
+        max_h = HEIGHT - 28
+        max_w = min(WIDTH - 80, 560)
+        scale = min(max_w / page_w, max_h / page_h)
+        rendered_w = max(1, int(page_w * scale))
+        rendered_h = max(1, int(page_h * scale))
+        page_rect = pygame.Rect(0, 0, rendered_w, rendered_h)
+        page_rect.center = (WIDTH // 2, HEIGHT // 2)
+        panel_rects = []
+        for source_rect in self.intro_panel_source_rects:
+            rect = pygame.Rect(
+                page_rect.x + int(source_rect.x * scale),
+                page_rect.y + int(source_rect.y * scale),
+                max(1, int(source_rect.width * scale)),
+                max(1, int(source_rect.height * scale)),
+            )
+            panel_rects.append(rect)
+        stamp_rect = pygame.Rect(
+            page_rect.x + int(self.intro_stamp_source_rect.x * scale),
+            page_rect.y + int(self.intro_stamp_source_rect.y * scale),
+            max(1, int(self.intro_stamp_source_rect.width * scale)),
+            max(1, int(self.intro_stamp_source_rect.height * scale)),
+        )
+        return page_rect, panel_rects, stamp_rect
+
+    def draw_intro_screen(self):
+        """한 장의 세로형 만화 페이지가 컷 순서대로 조립되고 슬로건이 도장처럼 찍힌다."""
+        now = pygame.time.get_ticks()
+        elapsed = max(0, now - (self.intro_started or now))
+
+        # 어두운 남청색 배경과 은은한 테두리로 만화 페이지를 강조
+        self.screen.fill((17, 14, 43))
+        for x in range(0, WIDTH, 64):
+            pygame.draw.line(self.screen, (22, 19, 53), (x, 0), (x, HEIGHT), 1)
+
+        page_rect, panel_rects, stamp_rect = self._intro_layout()
+        page_shadow = page_rect.inflate(18, 18)
+        pygame.draw.rect(self.screen, (5, 4, 18), page_shadow, border_radius=5)
+        pygame.draw.rect(self.screen, (196, 164, 105), page_rect.inflate(4, 4), 2)
+
+        # 각 컷은 최종 페이지에서 차지할 위치로부터 좌우로 미끄러져 들어온다.
+        # 등장 방향: 오른쪽, 왼쪽, 오른쪽, 왼쪽, 오른쪽.
+        for index, panel in enumerate(self.intro_panels):
+            if panel is None:
+                continue
+            start_ms = index * self.intro_panel_interval_ms
+            local = elapsed - start_ms
+            if local < 0:
+                continue
+
+            target = panel_rects[index]
+            fitted = pygame.transform.smoothscale(
+                panel, (target.width, target.height)
+            )
+            rect = fitted.get_rect(topleft=target.topleft)
+            direction = 1 if index % 2 == 0 else -1
+            if local < self.intro_enter_ms:
+                t = max(0.0, local / float(self.intro_enter_ms))
+                eased = 1.0 - (1.0 - t) ** 3
+                rect.x += int(direction * (WIDTH + target.width) * (1.0 - eased))
+            self.screen.blit(fitted, rect)
+
+        # 모든 컷이 모인 뒤 우하단 슬로건을 별도로 찍어 완성한다.
+        panels_done = ((max(0, len(self.intro_panels) - 1)
+                        * self.intro_panel_interval_ms) + self.intro_enter_ms)
+        stamp_start = panels_done + self.intro_read_hold_ms
+        stamp_elapsed = elapsed - stamp_start
+        if stamp_elapsed >= 0 and self.intro_stamp is not None:
+            base = pygame.transform.smoothscale(
+                self.intro_stamp, (stamp_rect.width, stamp_rect.height)
+            )
+            t = min(1.0, stamp_elapsed / float(self.intro_stamp_ms))
+            # 크게 시작해 빠르게 내려찍고, 짧게 튕긴 뒤 안착
+            if t < 1.0:
+                scale = 1.8 - 0.8 * (t * t)
+            else:
+                settle = min(1.0, (stamp_elapsed - self.intro_stamp_ms) / 220.0)
+                scale = 1.0 + 0.025 * (1.0 - settle)
+            stamp = pygame.transform.smoothscale(
+                base, (max(1, int(base.get_width() * scale)),
+                       max(1, int(base.get_height() * scale)))
+            )
+            shake = 0
+            if stamp_elapsed < 280:
+                shake = int(8 * (1.0 - stamp_elapsed / 280.0)
+                            * math.sin(stamp_elapsed * 0.085))
+            stamp_draw_rect = stamp.get_rect(
+                center=(stamp_rect.centerx + shake, stamp_rect.centery)
+            )
+            self.screen.blit(stamp, stamp_draw_rect)
+            if stamp_elapsed < 190:
+                flash = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+                flash.fill((255, 239, 196,
+                            int(105 * (1.0 - stamp_elapsed / 190.0))))
+                self.screen.blit(flash, (0, 0))
+
+        hint = self.small_font.render("건너뛰기: 클릭 또는 Enter", True, (238, 230, 210))
+        hint.set_alpha(190)
+        self.screen.blit(hint, hint.get_rect(bottomright=(WIDTH - 18, HEIGHT - 10)))
+
+    def finish_intro(self):
+        if self.screen_state == "intro":
+            self.screen_state = "game"
+            self.audio.start_main_bgm()
+            self.audio.play_se("Cursor1", 0.45)
+
+    def draw_title_screen(self):
+        if self.title_background is not None:
+            bg = pygame.transform.smoothscale(self.title_background, (WIDTH, HEIGHT))
+            self.screen.blit(bg, (0, 0))
+        else:
+            self.screen.fill((28, 22, 72))
+            title = pygame.font.SysFont("malgungothic", 76, bold=True).render(
+                "Clash Yutics", True, (255, 218, 65))
+            self.screen.blit(title, title.get_rect(center=(WIDTH // 2, 260)))
+
+        now = pygame.time.get_ticks()
+        transitioning = self.screen_state == "transition"
+        progress = 0.0
+        if transitioning and self.title_transition_started is not None:
+            progress = min(1.0, (now - self.title_transition_started) / 560.0)
+
+        if self.start_button_image is not None:
+            base_w, base_h = 430, 117
+            pulse = 1.0
+            if transitioning:
+                pulse = 1.0 + 0.07 * math.sin(progress * math.pi)
+            w, h = int(base_w * pulse), int(base_h * pulse)
+            button = pygame.transform.smoothscale(self.start_button_image, (w, h))
+            rect = button.get_rect(center=self.start_button_rect.center)
+            mouse_over = (not transitioning and rect.collidepoint(pygame.mouse.get_pos()))
+            if mouse_over:
+                bright = button.copy()
+                bright.fill((30, 20, 0, 0), special_flags=pygame.BLEND_RGBA_ADD)
+                button = bright
+            self.screen.blit(button, rect)
+        else:
+            rect = self.start_button_rect
+            pygame.draw.rect(self.screen, (247, 166, 35), rect, border_radius=14)
+            label = pygame.font.SysFont("malgungothic", 42, bold=True).render(
+                "게임 시작", True, (255, 247, 225))
+            self.screen.blit(label, label.get_rect(center=rect.center))
+
+        if transitioning:
+            fade = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+            fade.fill((8, 7, 24, int(255 * progress)))
+            self.screen.blit(fade, (0, 0))
+
+    def draw(self):
+        if self.screen_state == "intro":
+            self.draw_intro_screen()
+        elif self.screen_state in ("title", "transition"):
+            self.draw_title_screen()
+        else:
+            self.ui.draw(self)
+
+    def begin_title_transition(self):
+        if self.screen_state != "title":
+            return
+        self.screen_state = "transition"
+        self.title_transition_started = pygame.time.get_ticks()
+        self.audio.play_se("Cursor1", 0.9)
+
+    def previous_for_node(self, node):
+        """임의 위치 배치 후 다음 이동 경로를 판별할 직전 노드를 반환한다."""
+        if node in self.board.outer_index:
+            idx = self.board.outer_index[node]
+            return OUTER_ROUTE[(idx - 1) % len(OUTER_ROUTE)]
+        routes = [route for route in self.board.diagonal_routes if node in route]
+        if not routes:
+            return None
+        route = random.choice(routes)
+        idx = route.index(node)
+        return route[idx - 1] if idx > 0 else None
+
+    def apply_card(self, card, player, piece, target_piece=None):
+        owner_index = self.players.index(player)
+        opponent = self.players[1 - owner_index]
+        enemy_pieces = [p for p in opponent.pieces if p.started and not p.finished]
+        own_active = [p for p in player.pieces if p.started and not p.finished]
+        own_available = [p for p in player.pieces if not p.finished]
+
+        def require_piece():
+            return piece is not None and piece.owner is player and not piece.finished
+
+        effect = card.effect
+        if effect == "exchange":
+            if not require_piece() or not enemy_pieces:
+                return False
+            enemy = target_piece if target_piece in enemy_pieces else random.choice(enemy_pieces)
+            piece.position, enemy.position = enemy.position, piece.position
+            piece.previous_node, enemy.previous_node = enemy.previous_node, piece.previous_node
+            piece.path_history, enemy.path_history = enemy.path_history[:], piece.path_history[:]
+            piece.started, enemy.started = enemy.started, piece.started
+            return True
+
+        if effect == "choose_roll":
+            self.phase = "choose_roll"
+            self.last_result = "딸깍: 숫자 1~5 키를 눌러 도·개·걸·윷·모를 선택하세요."
+            return True
+
+        if effect == "mutual_capture":
+            if not require_piece() or not enemy_pieces:
+                self.last_result = "물귀신: 진행 중인 아군 말과 상대 말이 모두 필요합니다."
+                return False
+            enemy = target_piece if target_piece in enemy_pieces else None
+            if enemy is None:
+                self.last_result = "물귀신: 상대 말을 다시 지정하세요."
+                return False
+            piece.reset()
+            enemy.reset()
+            self.last_result = "물귀신: 내 말과 상대 말이 함께 출발점으로 돌아갔습니다."
+            return True
+
+        if effect == "curse":
+            self.roll_modifier[1 - owner_index] -= 2
+            return True
+        if effect == "zero":
+            self.zero_next[1 - owner_index] = True
+            return True
+        if effect == "bus":
+            if not require_piece() or not own_active:
+                return False
+            target = target_piece if target_piece in own_active and target_piece is not piece else random.choice([p for p in own_active if p is not piece] or own_active)
+            piece.position = target.position
+            piece.previous_node = target.previous_node
+            piece.path_history = target.path_history[:]
+            piece.started = True
+            return True
+        if effect == "freeze":
+            if not enemy_pieces:
+                return False
+            target = target_piece if target_piece in enemy_pieces else random.choice(enemy_pieces)
+            # 상태는 말 자체에 귀속된다. 같은 상태를 다시 받아도 중첩하지 않는다.
+            target.add_status("freeze", "빙결")
+            self.freeze_next[1 - owner_index].add(target.number)
+            return True
+        if effect == "sacrifice":
+            if not require_piece():
+                return False
+            targets = [p for p in own_available if p is not piece]
+            if not targets:
+                return False
+            piece.finished = True  # 희생된 말은 게임에서 제거
+            piece.shield = False
+            piece.path_history.clear()
+            piece.clear_statuses()
+            self.freeze_next[owner_index].discard(piece.number)
+            self.reverse_next[owner_index].discard(piece.number)
+            target = target_piece if target_piece in targets else random.choice(targets)
+            self.move_piece(target, 3)
+            return True
+        if effect == "earthquake":
+            # 이미 윷판에 진입한 말만 무작위 위치로 이동한다.
+            nodes = [node for node in NODE_COORDS if node != START_POS]
+            for p in self.players[0].pieces + self.players[1].pieces:
+                if p.started and not p.finished:
+                    p.position = random.choice(nodes)
+                    p.previous_node = self.previous_for_node(p.position)
+                    p.path_history.clear()
+            return True
+        if effect == "reverse":
+            if not require_piece():
+                return False
+            selected = target_piece if target_piece in own_active else piece
+            if selected is None:
+                return False
+            selected.add_status("reverse", "역행")
+            self.reverse_next[owner_index].add(selected.number)
+            return True
+        if effect == "yutseung":
+            self.yutseung_next[owner_index] = True
+            return True
+        if effect == "all_or_nothing":
+            self.all_or_nothing_next[owner_index] = True
+            return True
+        if effect == "steal":
+            if not opponent.hand:
+                return False
+            stolen = random.choice(opponent.hand)
+            opponent.hand.remove(stolen)
+            opponent.discard.append(stolen)
+            self.last_result = f"도둑질: 상대의 {stolen.name} 카드를 훔쳐 즉시 사용합니다."
+            self.audio.play_card_effect(stolen.effect)
+            return self.apply_card(stolen, player, piece)
+        if effect == "random_box":
+            # 손패만 참조하던 버그 수정: 덱과 손패에서 실제로 발동할 수 있는
+            # 다른 카드의 효과를 무작위로 고른다. 랜덤 박스는 다시 뽑지 않는다.
+            # 카드 자체를 가져오는 것이 아니라 효과만 복제하므로 원본 카드는 보존한다.
+            def find_target(other_card):
+                kind = other_card.effect
+                if kind in ("exchange", "mutual_capture"):
+                    if not own_available or not enemy_pieces:
+                        return None, None, False
+                    return random.choice(own_available), random.choice(enemy_pieces), True
+                if kind in ("bus", "sacrifice"):
+                    pool = own_active if kind == "bus" else own_available
+                    if len(pool) < 2:
+                        return None, None, False
+                    first, second = random.sample(pool, 2)
+                    return first, second, True
+                if kind in ("reverse", "return", "recoil"):
+                    if not own_active:
+                        return None, None, False
+                    return random.choice(own_active), None, True
+                if kind == "freeze":
+                    return None, (random.choice(enemy_pieces) if enemy_pieces else None), bool(enemy_pieces)
+                if kind == "steal":
+                    return None, None, bool(opponent.hand)
+                if kind == "quake":
+                    return None, None, bool(own_active or enemy_pieces)
+                if kind == "earthquake":
+                    return None, None, bool(own_active or enemy_pieces)
+                return None, None, True
+
+            candidates = [c for c in player.hand + player.deck
+                          if c is not card and c.effect != "random_box"]
+            random.shuffle(candidates)
+            for chosen in candidates:
+                target, second_target, available = find_target(chosen)
+                if not available:
+                    continue
+                self.audio.play_card_effect(chosen.effect)
+                if self.apply_card(chosen, player, target, second_target):
+                    detail = chosen.description
+                    if chosen.effect == "choose_roll":
+                        detail = "숫자 1~5를 눌러 윷 결과를 선택하세요"
+                    self.last_result = f"랜덤 박스 → {chosen.name}! {detail}"
+                    return True
+            self.last_result = "랜덤 박스: 덱과 손패에 지금 발동 가능한 다른 카드가 없습니다."
+            return False
+        if effect == "recoil":
+            selected = target_piece if target_piece in own_available else piece
+            if selected is None or selected.owner is not player or selected.finished or not selected.started:
+                self.last_result = "반동: 이동할 아군 말을 다시 선택하세요."
+                return False
+            # 10칸 이동 중 경로가 끊기더라도 게임을 중단하지 않고 효과를 종료한다.
+            self.move_piece(selected, 10)
+            self.skip_next_turn[owner_index] = True
+            return True
+        if effect == "return":
+            selected = target_piece if target_piece in own_available else piece
+            if selected is None or selected.owner is not player or selected.finished or not selected.started:
+                self.last_result = "귀환: 출발점으로 돌려보낼 아군 말을 다시 선택하세요."
+                return False
+            selected.reset()
+            return True
+        if effect == "jjokbak":
+            self.jjokbak_next[1 - owner_index] = True
+            return True
+        if effect == "quake":
+            for p in player.pieces:
+                if p.started and not p.finished:
+                    self.move_piece(p, 1)
+            for p in opponent.pieces:
+                if p.started and not p.finished:
+                    self.move_piece(p, -1)
+            return True
+        return False
+
+    def roll_yut(self):
+        player_index = self.turn
+        # 카드 효과로 발생하는 강제 이동은 실제 윷가락 결과와 구분해 표시한다.
+        if self.jjokbak_next[player_index]:
+            self.jjokbak_next[player_index] = False
+            self.last_roll = "빽도"
+            self.last_faces = None
+            self.last_result = "쪽박! 빽도 효과가 적용됩니다."
+            self.phase = "select_move"
+            return -2
+
+        if self.zero_next[player_index]:
+            self.zero_next[player_index] = False
+            self.last_roll = "0"
+            self.last_faces = None
+            self.last_result = "낙! 이번 이동은 0칸입니다."
+            self.phase = "select_move"
+            return 0
+
+        if self.forced_roll:
+            result = self.forced_roll
+            self.forced_roll = None
+        elif self.all_or_nothing_next[player_index]:
+            result = random.choice(["도", "모"])
+            self.all_or_nothing_next[player_index] = False
+        else:
+            # 윷가락 4개를 각각 독립적으로 던진다.
+            # True=뒷면, False=앞면. 앞/뒷면 개수로 족보를 판정한다.
+            self.last_faces = [bool(random.getrandbits(1)) for _ in range(4)]
+            back_count = sum(self.last_faces)
+            front_count = 4 - back_count
+            result = {0: "모", 1: "도", 2: "개", 3: "걸", 4: "윷"}[front_count]
+
+        # 선택 카드로 지정된 결과도 해당 족보에 맞는 앞/뒷면 조합으로 시각화한다.
+        if result == "빽도":
+            self.last_faces = None
+        if result in ("도", "개", "걸", "윷", "모"):
+            back_count = {"모": 4, "도": 3, "개": 2, "걸": 1, "윷": 0}[result]
+            if self.last_faces is None or sum(self.last_faces) != back_count:
+                backs = set(random.sample(range(4), back_count))
+                self.last_faces = [i in backs for i in range(4)]
+
+        steps = {"빽도": -1, "도": 1, "개": 2, "걸": 3, "윷": 4, "모": 5}[result]
+        if result == "도" and self.yutseung_next[player_index]:
+            steps = 10
+            self.yutseung_next[player_index] = False
+            self.last_result = "윷생역전! 도가 나와 10칸 이동합니다."
+        else:
+            steps = max(0, steps + self.roll_modifier[player_index])
+            self.roll_modifier[player_index] = 0
+            self.last_result = f"{result}! 이동할 말을 선택하세요."
+        self.last_roll = result
+        self.phase = "select_move"
+        return steps
+
+
+    def damage_castle(self, player_index, amount=1):
+        """완주한 말 수만큼 성 체력을 감소시키고 피해 흔들림을 시작한다."""
+        if amount <= 0 or self.castle_health[player_index] <= 0:
+            return 0
+        actual = min(amount, self.castle_health[player_index])
+        self.castle_health[player_index] -= actual
+        self.castle_shake_started[player_index] = pygame.time.get_ticks()
+        self.castle_shake_strength[player_index] = min(13.0, 7.0 + actual * 2.0)
+        if self.castle_health[player_index] <= 0:
+            self.castle_health[player_index] = 0
+            self.winner = self.players[1 - player_index]
+            self.phase = "game_over"
+        return actual
+
+    def move_piece(self, piece, steps, take_shortcut=False):
+        if piece.finished:
+            return 0
+
+        owner_index = self.players.index(piece.owner)
+        moving_group = self.get_stacked_pieces(piece)
+        was_stacked = len(moving_group) > 1
+
+        # 업힌 말 중 하나라도 빙결이면 그룹 이동을 막는다.
+        frozen = [m for m in moving_group
+                  if m.has_status("freeze") or m.number in self.freeze_next[owner_index]]
+        if frozen:
+            for member in frozen:
+                member.remove_status("freeze")
+                self.freeze_next[owner_index].discard(member.number)
+            self.last_result = "빙결! 업힌 말 무리가 이번 이동을 할 수 없습니다. 빙결이 해제되었습니다."
+            return 0
+
+        # 업힌 말 중 역행 상태가 하나라도 있으면 그룹 전체에 적용한다.
+        reversed_members = [m for m in moving_group
+                            if m.has_status("reverse") or m.number in self.reverse_next[owner_index]]
+        reverse_active = bool(reversed_members)
+        if reverse_active:
+            steps = -steps
+
+        if steps == 0:
+            self.last_result = "이동하지 않습니다."
+            return 0
+
+        was_unstarted = not piece.started
+        staging_point = self._piece_staging_position(piece) if was_unstarted else None
+
+        if steps < 0:
+            moved = 0
+            animation_nodes = [piece.position if piece.started else START_POS]
+            for _ in range(abs(steps)):
+                if not piece.path_history:
+                    break
+                previous = piece.path_history[-1]
+                current = piece.position
+                for member in moving_group:
+                    if member.path_history:
+                        member.path_history.pop()
+                    member.position = previous
+                    member.previous_node = current
+                    member.started = True
+                animation_nodes.append(previous)
+                moved += 1
+            if moved == 0:
+                self.last_result = "이전 이동 경로가 없어 뒤로 이동할 수 없습니다."
+                return 0
+            self.last_result = (f"업힌 말 {len(moving_group)}개가 함께 {moved}칸 후퇴했습니다."
+                                if was_stacked else f"빽도! {moved}칸 뒤로 이동했습니다.")
+            self._start_piece_animation(moving_group, animation_nodes)
+        else:
+            current_position = piece.position if piece.started else START_POS
+            current_previous = piece.previous_node
+            traversed = []
+            for step_index in range(steps):
+                next_position = self.board.next_node(
+                    current_position, current_previous,
+                    take_shortcut if step_index == 0 else False
+                )
+                if next_position is None:
+                    self.last_result = "이동 경로를 찾지 못했습니다. 말은 현재 발판에 남습니다."
+                    return 0
+                old_position = current_position
+                traversed.append(old_position)
+                current_previous, current_position = old_position, next_position
+
+                if current_position == START_POS and old_position != START_POS:
+                    finish_nodes = traversed + [current_position]
+                    if was_unstarted:
+                        finish_nodes.insert(0, staging_point)
+                    self._start_piece_animation(moving_group, finish_nodes)
+                    completed_count = 0
+                    for member in moving_group:
+                        if not member.finished:
+                            completed_count += 1
+                        member.position = START_POS
+                        member.previous_node = old_position
+                        member.started = True
+                        member.finished = True
+                        member.path_history.clear()
+                        member.clear_statuses()
+                        self.freeze_next[owner_index].discard(member.number)
+                        self.reverse_next[owner_index].discard(member.number)
+                    opponent_index = 1 - owner_index
+                    damage = self.damage_castle(opponent_index, completed_count)
+                    self.last_result = (f"업힌 말 {completed_count}개가 함께 완주했습니다! "
+                                        if was_stacked else f"{piece.owner.name}의 말 {piece.number + 1} 완주! ")
+                    self.last_result += ("상대 성이 피해를 입었습니다!" if damage else "")
+                    if self.phase == "game_over":
+                        self.last_result += f" · {self.winner.name} 승리! 상대 성이 함락되었습니다."
+                    return 0
+
+            shared_history = piece.path_history[:] + traversed
+            movement_nodes = traversed + [current_position]
+            if was_unstarted:
+                # 대기 구역에서 출발 발판(BR)으로 먼저 이동한 뒤 첫 칸부터 경로를 따라간다.
+                movement_nodes.insert(0, staging_point)
+            self._start_piece_animation(moving_group, movement_nodes)
+            for member in moving_group:
+                member.position = current_position
+                member.previous_node = current_previous
+                member.started = True
+                member.path_history = shared_history[:]
+
+            friendly = [other for other in piece.owner.pieces
+                        if other not in moving_group and not other.finished
+                        and other.started and other.position == current_position]
+            if friendly:
+                for member in friendly:
+                    member.previous_node = current_previous
+                    member.path_history = shared_history[:]
+                self.last_result = (f"아군 말 {len(friendly)}개와 합류했습니다. "
+                                    f"이제 업힌 말 {len(moving_group) + len(friendly)}개가 함께 이동합니다!")
+            elif was_stacked:
+                self.last_result = f"업힌 말 {len(moving_group)}개가 함께 {steps}칸 이동했습니다."
+            else:
+                self.last_result = f"말 {piece.number + 1}이(가) {steps}칸 이동했습니다."
+
+        # 실제 이동이 성공한 뒤에만 역행 상태를 소모한다.
+        if reverse_active:
+            for member in reversed_members:
+                member.remove_status("reverse")
+                self.reverse_next[owner_index].discard(member.number)
+
+        captured = 0
+        for opponent in self.players:
+            if opponent is piece.owner:
+                continue
+            for enemy in opponent.pieces:
+                if not enemy.finished and enemy.started and enemy.position == piece.position:
+                    if enemy.shield:
+                        enemy.shield = False
+                        self.last_result += " 상대의 보호막이 말을 지켰습니다."
+                    else:
+                        self.piece_animations.pop(enemy, None)
+                        enemy.reset()
+                        captured += 1
+        if captured:
+            self.last_result += f" 상대 말 {captured}개를 잡았습니다!"
+        return captured
+
+    def finish_turn(self, extra=False):
+        self.selected_piece = None
+        self.selected_card = None
+        self.take_shortcut = False
+        if self.current.all_finished():
+            self.winner = self.current
+            self.last_result = f"{self.current.name} 승리!"
+            self.phase = "game_over"
+            return
+        if extra:
+            # 윷/모 또는 상대 말을 잡았을 때는 카드 획득 없이 윷만 한 번 더 던진다.
+            self.phase = "throw"
+            self.last_result += " 윷을 한 번 더 던지세요! (추가 카드 없음)"
+        else:
+            self.turn = 1 - self.turn
+            if self.skip_next_turn[self.turn]:
+                skipped_name = self.current.name
+                self.skip_next_turn[self.turn] = False
+                self.turn = 1 - self.turn
+                self.phase = "draw"
+                self.last_result += f" {skipped_name}은(는) 반동 효과로 이번 차례를 쉽니다."
+            else:
+                self.phase = "draw"
+
+    def card_target_kind(self, card):
+        return {
+            "exchange": "own_enemy", "mutual_capture": "own_enemy",
+            "bus": "own_two", "sacrifice": "own_two",
+            "freeze": "enemy", "reverse": "own", "recoil": "own", "return": "own",
+        }.get(card.effect)
+
+    def begin_card_vfx(self, player, card, first_piece=None, second_piece=None):
+        self.pending_card_use = (player, card, first_piece, second_piece)
+        # 새 스프라이트 시트가 검증된 카드만 프레임 애니메이션을 사용한다.
+        # 예외 시트는 기존의 안전한 벡터 이펙트로 유지한다.
+        if card.effect in CARD_VFX_SPRITES:
+            try:
+                self.active_vfx = SpriteSheetCardVFX(card, self.ui.asset_root)
+            except (pygame.error, OSError, ValueError):
+                self.active_vfx = CardVFX(card)
+        else:
+            self.active_vfx = CardVFX(card)
+        # 카드 이펙트 애니메이션과 효과음은 같은 프레임에서 시작한다.
+        self.audio.play_card_effect(card.effect)
+        self.last_result = f"{card.name} 카드 발동 준비!"
+        self.phase = "card_vfx"
+
+    def handle_click(self, pos):
+        if self.screen_state == "title":
+            if self.start_button_rect.collidepoint(pos):
+                self.begin_title_transition()
+            return
+        if self.screen_state != "game":
+            return
+        if self.active_vfx or self.phase == "game_over" or self._has_active_piece_animation():
+            return
+        for key, (rect, enabled) in self.buttons.items():
+            if enabled and rect.collidepoint(pos):
+                if key.startswith("piece_"):
+                    index = int(key.split("_")[1])
+                    self.selected_piece = self.current.pieces[index]
+                    if self.phase == "select_move":
+                        at_corner_branch = (
+                            self.selected_piece.started
+                            and self.selected_piece.position in (Board.CORNERS - {"BL"})
+                            and self.pending_steps > 0
+                        )
+                        at_center_branch = (
+                            self.selected_piece.started
+                            and self.selected_piece.position == "C"
+                            and self.selected_piece.previous_node == "D2B"
+                            and self.pending_steps > 0
+                        )
+                        if at_corner_branch or at_center_branch:
+                            self.pending_route_piece = self.selected_piece
+                            self.phase = "select_route"
+                            self.last_result = ("중앙 분기점입니다. 바깥길은 왼쪽 아래로, 대각선 지름길은 오른쪽 아래로 이동합니다."
+                                                if at_center_branch else
+                                                "모서리 분기점입니다. 바깥길 또는 대각선 지름길을 선택하세요.")
+                        else:
+                            captured_count = self.move_piece(self.selected_piece, self.pending_steps, False) or 0
+                            extra = self.last_roll in ("윷", "모") or captured_count > 0
+                            self.finish_turn(extra=extra)
+                    return
+                if key.startswith("card_") and self.phase == "action":
+                    index = int(key.split("_")[1])
+                    if index < len(self.current.hand):
+                        self.selected_card = self.current.hand[index]
+                    return
+                if key == "draw" and self.phase == "draw":
+                    self.current.draw()
+                    self.phase = "action"
+                    self.last_result = "카드를 뽑았습니다. 카드를 사용하거나 윷을 던지세요."
+                    return
+                if key == "use" and self.phase == "action" and self.selected_card:
+                    kind = self.card_target_kind(self.selected_card)
+                    if kind:
+                        self.target_card = self.selected_card
+                        self.target_first_piece = None
+                        self.target_step = 0
+                        self.phase = "card_target"
+                        self.last_result = "카드 효과를 적용할 말을 목록에서 선택하세요."
+                    else:
+                        self.begin_card_vfx(self.current, self.selected_card, self.selected_piece, None)
+                    return
+                if key == "target_cancel" and self.phase == "card_target":
+                    self.target_card = None
+                    self.target_first_piece = None
+                    self.target_step = 0
+                    self.phase = "action"
+                    self.last_result = "대상 선택을 취소했습니다."
+                    return
+                if key.startswith("target_") and self.phase == "card_target":
+                    _, side, idx_text = key.split("_")
+                    owner = self.current if side == "own" else self.players[1 - self.turn]
+                    chosen = owner.pieces[int(idx_text)]
+                    kind = self.card_target_kind(self.target_card)
+                    if chosen.finished:
+                        self.last_result = "완주한 말은 대상으로 선택할 수 없습니다."
+                        return
+                    if side == "enemy" and (not chosen.started or kind != "enemy" and kind != "own_enemy"):
+                        self.last_result = "현재 윷판 위에 있는 상대 말만 선택할 수 있습니다."
+                        return
+                    if side == "own" and kind in ("own", "own_two", "own_enemy") and not chosen.started and self.target_card.effect != "sacrifice":
+                        self.last_result = "윷판 위에 있는 아군 말을 선택하세요."
+                        return
+                    if kind in ("own", "own_two", "own_enemy") and side != "own" and self.target_step == 0:
+                        continue
+                    if kind == "enemy" and side != "enemy":
+                        continue
+                    if kind == "own_enemy" and self.target_step == 1 and side != "enemy":
+                        continue
+                    if kind == "own_two" and self.target_step == 1 and side != "own":
+                        continue
+                    if self.target_step == 0:
+                        self.target_first_piece = chosen
+                        if kind in ("own_enemy", "own_two"):
+                            self.target_step = 1
+                            self.last_result = "두 번째 대상을 선택하세요."
+                            return
+                        first = chosen if side == "own" else None
+                        second = chosen if side == "enemy" else None
+                    else:
+                        if kind == "own_two" and chosen is self.target_first_piece:
+                            self.last_result = "서로 다른 아군 말 두 개를 선택해야 합니다."
+                            return
+                        first = self.target_first_piece
+                        second = chosen
+                    if kind == "enemy":
+                        first, second = None, chosen
+                    self.begin_card_vfx(self.current, self.target_card, first, second)
+                    self.target_card = None
+                    self.target_first_piece = None
+                    self.target_step = 0
+                    return
+                if key in ("route_outer", "route_shortcut") and self.phase == "select_route":
+                    self.take_shortcut = (key == "route_shortcut")
+                    captured_count = self.move_piece(self.pending_route_piece, self.pending_steps, self.take_shortcut) or 0
+                    extra = self.last_roll in ("윷", "모") or captured_count > 0
+                    self.pending_route_piece = None
+                    self.finish_turn(extra=extra)
+                    return
+                if key == "roll" and self.phase in ("action", "throw"):
+                    self.pending_steps = self.roll_yut()
+                    return
+                if key == "end_turn" and self.phase == "action":
+                    self.last_result = "행동을 마치고 턴을 종료했습니다."
+                    self.finish_turn(extra=False)
+                    return
+
+
+    def run(self):
+        while self.running:
+            dt = self.clock.tick(FPS) / 1000.0
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    self.running = False
+                elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    if self.screen_state == "intro":
+                        self.finish_intro()
+                    else:
+                        self.handle_click(event.pos)
+                elif (event.type == pygame.KEYDOWN and self.screen_state == "intro"
+                      and event.key in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_ESCAPE)):
+                    self.finish_intro()
+                elif (event.type == pygame.KEYDOWN and self.screen_state == "title"
+                      and event.key in (pygame.K_RETURN, pygame.K_SPACE)):
+                    self.begin_title_transition()
+                elif (event.type == pygame.KEYDOWN and self.screen_state == "game"
+                      and self.phase == "choose_roll" and not self.active_vfx):
+                    choices = {pygame.K_1: "도", pygame.K_2: "개",
+                               pygame.K_3: "걸", pygame.K_4: "윷",
+                               pygame.K_5: "모"}
+                    if event.key in choices:
+                        self.forced_roll = choices[event.key]
+                        self.phase = "action"
+                        self.last_result = f"딸깍: {self.forced_roll}을 선택했습니다. 윷을 던지세요."
+
+            if self.screen_state == "intro" and self.intro_started is not None:
+                panels_done = (max(0, len(self.intro_panels) - 1) * self.intro_panel_interval_ms
+                               + self.intro_enter_ms)
+                intro_duration = (panels_done + self.intro_read_hold_ms + self.intro_stamp_ms
+                                  + self.intro_stamp_hold_ms)
+                if pygame.time.get_ticks() - self.intro_started >= intro_duration:
+                    self.finish_intro()
+
+            if self.screen_state == "transition" and self.title_transition_started is not None:
+                if pygame.time.get_ticks() - self.title_transition_started >= 560:
+                    self.screen_state = "intro"
+                    self.intro_started = pygame.time.get_ticks()
+
+            if self.screen_state == "game" and self.active_vfx:
+                self.active_vfx.update(dt)
+                if self.active_vfx.progress() >= 1.0:
+                    player, card, piece, target_piece = self.pending_card_use
+                    self.active_vfx = None
+                    self.pending_card_use = None
+                    try:
+                        applied = self.apply_card(card, player, piece, target_piece)
+                    except Exception as exc:
+                        applied = False
+                        self.last_result = f"{card.name} 처리 오류: {type(exc).__name__}: {exc}"
+                    if applied:
+                        if self.phase == "card_vfx":
+                            self.phase = "action"
+                        if card in player.hand:
+                            player.hand.remove(card)
+                        if card not in player.discard:
+                            player.discard.append(card)
+                        if card.effect != "random_box" and not self.last_result.startswith("랜덤 박스"):
+                            self.last_result = f"{card.name} 카드 사용!"
+                        self.selected_card = None
+                    else:
+                        if card.effect != "random_box" and "처리 오류:" not in self.last_result:
+                            self.last_result = f"{card.name}: 현재 조건에서는 효과를 사용할 수 없습니다."
+                        if self.phase == "card_vfx":
+                            self.phase = "action"
+
+            self.draw()
+            pygame.display.flip()
+        pygame.quit()
+        sys.exit()
+
+
+
+if __name__ == "__main__":
+    Game().run()
